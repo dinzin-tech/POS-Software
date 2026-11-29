@@ -34,6 +34,8 @@ import { useCartStore } from '@/store/useCartStore';
 import { siteConfig } from '@/config/site';
 import DishPlaceholder from '@/components/ui/DishPlaceholder';
 import { MenuItem, OrderType } from '@/types';
+import RecommendationsRow from '@/components/cart/RecommendationsRow';
+import { validateCustomerPhone } from '@/lib/phoneValidation';
 
 interface StoredOrderTicket {
   order_id: string;
@@ -118,7 +120,7 @@ export default function OrderPageClient() {
   const [isCheckoutOpen, setIsCheckoutOpen] = useState(false);
   const [customerName, setCustomerName] = useState('');
   const [customerPhone, setCustomerPhone] = useState('');
-  const [paymentMethod, setPaymentMethod] = useState<'online' | 'cash'>('online');
+  const [paymentMethod, setPaymentMethod] = useState<'online'>('online');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [checkoutError, setCheckoutError] = useState('');
 
@@ -181,24 +183,30 @@ export default function OrderPageClient() {
 
     try {
       let foundData: any = null;
-      for (const apiUrl of candidateUrls) {
-        try {
-          const isPhone = /^\d{10}$/.test(clean.replace(/\D/g, ''));
-          const param = isPhone ? `phone=${encodeURIComponent(clean)}` : `order_id=${encodeURIComponent(clean)}`;
-          const url = apiUrl.includes('?')
-            ? `${apiUrl}&action=order_status&${param}`
-            : `${apiUrl}?action=order_status&${param}`;
-
-          const res = await fetch(url);
-          if (res.ok) {
-            const data = await res.json().catch(() => null);
-            if (data && data.ok) {
-              foundData = data;
-              break;
-            }
+      const isPhone = /^\d{10}$/.test(clean.replace(/\D/g, ''));
+      const param = isPhone ? `phone=${encodeURIComponent(clean)}` : `order_id=${encodeURIComponent(clean)}`;
+      
+      try {
+        const url = `${defaultApiUrl}?action=order_status&${param}`;
+        const res = await fetch(url);
+        if (res.ok) {
+          const data = await res.json().catch(() => null);
+          if (data && data.ok) {
+            foundData = data;
           }
-        } catch {
-          // try next
+        }
+      } catch {
+        // try fallback
+      }
+
+      if (!foundData) {
+        const fbUrl = `/sharedhost-mobile/api.php?action=order_status&${param}`;
+        const res = await fetch(fbUrl).catch(() => null);
+        if (res?.ok) {
+          const data = await res.json().catch(() => null);
+          if (data && data.ok) {
+            foundData = data;
+          }
         }
       }
 
@@ -271,7 +279,7 @@ export default function OrderPageClient() {
     if (!activeTicket || activeTicket.bill_number) return;
 
     let attempts = 0;
-    const maxAttempts = 20;
+    const maxAttempts = 10;
     const pollId = setInterval(async () => {
       attempts += 1;
       if (attempts > maxAttempts) {
@@ -280,48 +288,42 @@ export default function OrderPageClient() {
       }
 
       try {
-        for (const apiUrl of candidateUrls) {
-          const url = apiUrl.includes('?')
-            ? `${apiUrl}&action=order_status&order_id=${encodeURIComponent(activeTicket.order_number)}`
-            : `${apiUrl}?action=order_status&order_id=${encodeURIComponent(activeTicket.order_number)}`;
-
-          const res = await fetch(url);
-          if (res.ok) {
-            const data = await res.json().catch(() => null);
-            if (data?.bill_number && typeof data.bill_number === 'string') {
-              setActiveTicket((prev) => {
-                if (!prev) return null;
-                const updated = {
-                  ...prev,
-                  order_number: data.order_number || prev.order_number,
-                  bill_url: data.bill_url || prev.bill_url,
-                  bill_number: data.bill_number,
-                  status: 'confirmed' as const,
-                };
-                // update in storage
-                setRecentOrders((old) => {
-                  const list = old.map((o) => o.order_number === updated.order_number ? updated : o);
-                  try {
-                    localStorage.setItem('five_star_recent_orders', JSON.stringify(list));
-                  } catch {
-                    // ignore
-                  }
-                  return list;
-                });
-                return updated;
+        const url = `/dashboard/api.php?action=order_status&order_id=${encodeURIComponent(activeTicket.order_number)}`;
+        const res = await fetch(url);
+        if (res.ok) {
+          const data = await res.json().catch(() => null);
+          if (data?.bill_number && typeof data.bill_number === 'string') {
+            setActiveTicket((prev) => {
+              if (!prev) return null;
+              const updated = {
+                ...prev,
+                order_number: data.order_number || prev.order_number,
+                bill_url: data.bill_url || prev.bill_url,
+                bill_number: data.bill_number,
+                status: 'confirmed' as const,
+              };
+              // update in storage
+              setRecentOrders((old) => {
+                const list = old.map((o) => o.order_number === updated.order_number ? updated : o);
+                try {
+                  localStorage.setItem('five_star_recent_orders', JSON.stringify(list));
+                } catch {
+                  // ignore
+                }
+                return list;
               });
-              clearInterval(pollId);
-              break;
-            }
+              return updated;
+            });
+            clearInterval(pollId);
           }
         }
       } catch {
         // ignore polling error
       }
-    }, 2500);
+    }, 4000);
 
     return () => clearInterval(pollId);
-  }, [activeTicket, candidateUrls]);
+  }, [activeTicket]);
 
   // Filtered menu items
   const filteredItems = useMemo(() => {
@@ -413,21 +415,37 @@ export default function OrderPageClient() {
       let submittedData: any = null;
       let lastError = 'Failed to submit in-store order. Please ask staff or try again.';
 
-      for (const apiUrl of candidateUrls) {
+      try {
+        const submitUrl = `${defaultApiUrl}?action=submit_order`;
+        const res = await fetch(submitUrl, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify(orderPayload),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data?.ok) {
+          submittedData = data;
+        } else if (data?.error) {
+          lastError = data.error;
+        }
+      } catch (e: any) {
+        lastError = e?.message || lastError;
+      }
+
+      if (!submittedData) {
         try {
-          const submitUrl = apiUrl.includes('?') ? `${apiUrl}&action=submit_order` : `${apiUrl}?action=submit_order`;
-          const res = await fetch(submitUrl, {
+          const fbUrl = '/sharedhost-mobile/api.php?action=submit_order';
+          const res = await fetch(fbUrl, {
             method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Accept: 'application/json',
-            },
+            headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
             body: JSON.stringify(orderPayload),
           });
           const data = await res.json().catch(() => ({}));
           if (res.ok && data?.ok) {
             submittedData = data;
-            break;
           } else if (data?.error) {
             lastError = data.error;
           }
@@ -517,8 +535,9 @@ export default function OrderPageClient() {
       setCheckoutError('Please enter your name.');
       return;
     }
-    if (!customerPhone.trim() || customerPhone.trim().replace(/\D/g, '').length < 10) {
-      setCheckoutError('Please enter a valid 10-digit mobile number for WhatsApp updates.');
+    const phoneValidation = validateCustomerPhone(customerPhone);
+    if (!phoneValidation.isValid) {
+      setCheckoutError(phoneValidation.error || 'Please enter a valid 10-digit mobile number for WhatsApp updates.');
       return;
     }
     if (cartItems.length === 0) {
@@ -526,80 +545,68 @@ export default function OrderPageClient() {
       return;
     }
 
-    if (paymentMethod === 'online') {
-      setIsSubmitting(true);
-      const isLoaded = await loadRazorpayScript();
-      if (!isLoaded || typeof (window as any).Razorpay === 'undefined') {
-        setIsSubmitting(false);
-        setCheckoutError('Razorpay payment gateway failed to load. Please select "Pay at Counter".');
-        return;
-      }
+    setIsSubmitting(true);
+    const isLoaded = await loadRazorpayScript();
+    if (!isLoaded || typeof (window as any).Razorpay === 'undefined') {
+      setIsSubmitting(false);
+      setCheckoutError('Razorpay payment gateway failed to load. Please check your internet connection.');
+      return;
+    }
 
-      let razorpayKey = siteConfig.razorpayKeyId || 'rzp_test_5StarNelamangala';
-      for (const apiUrl of candidateUrls) {
-        try {
-          const cfgUrl = apiUrl.includes('?') ? `${apiUrl}&action=payment_config` : `${apiUrl}?action=payment_config`;
-          const res = await fetch(cfgUrl);
-          if (res.ok) {
-            const cfg = await res.json().catch(() => ({}));
-            if (cfg?.razorpay_key_id && typeof cfg.razorpay_key_id === 'string' && cfg.razorpay_key_id.trim() !== '') {
-              razorpayKey = cfg.razorpay_key_id.trim();
-              break;
-            }
-          }
-        } catch {
-          // ignore
+    let razorpayKey = siteConfig.razorpayKeyId || 'rzp_test_5StarNelamangala';
+    try {
+      const cfgUrl = `${defaultApiUrl}?action=payment_config`;
+      const res = await fetch(cfgUrl);
+      if (res.ok) {
+        const cfg = await res.json().catch(() => ({}));
+        if (cfg?.razorpay_key_id && typeof cfg.razorpay_key_id === 'string' && cfg.razorpay_key_id.trim() !== '') {
+          razorpayKey = cfg.razorpay_key_id.trim();
         }
       }
+    } catch {
+      // ignore
+    }
 
-      const options = {
-        key: razorpayKey,
-        amount: Math.round(total * 100),
-        currency: 'INR',
-        name: siteConfig.name,
-        description: `${orderType === 'dine-in' ? 'Dine-In' : 'Takeaway'} Order • Nelamangala Flagship`,
-        image: '/images/logo/five-star-emblem.png',
-        prefill: {
-          name: customerName.trim(),
-          contact: customerPhone.trim(),
-        },
-        theme: {
-          color: '#d93829',
-        },
-        handler: async (response: any) => {
-          await submitInStoreOrder({
-            payment_status: 'paid',
-            payment_method: 'online',
-            payment_id: response.razorpay_payment_id || `PAY-${Date.now().toString().slice(-6)}`,
-            razorpay_order_id: response.razorpay_order_id || '',
-            razorpay_signature: response.razorpay_signature || '',
-          });
-        },
-        modal: {
-          ondismiss: () => {
-            setIsSubmitting(false);
-          },
-        },
-      };
-
-      try {
-        const rzp = new (window as any).Razorpay(options);
-        rzp.on('payment.failed', (failResp: any) => {
-          setIsSubmitting(false);
-          setCheckoutError(failResp?.error?.description || 'Payment failed or cancelled. Please try again or pay at counter.');
+    const options = {
+      key: razorpayKey,
+      amount: Math.round(total * 100),
+      currency: 'INR',
+      name: siteConfig.name,
+      description: `${orderType === 'dine-in' ? 'Dine-In' : 'Takeaway'} Order • Nelamangala Flagship`,
+      image: '/images/logo/five-star-emblem.png',
+      prefill: {
+        name: customerName.trim(),
+        contact: phoneValidation.cleanDigits,
+      },
+      theme: {
+        color: '#d93829',
+      },
+      handler: async (response: any) => {
+        await submitInStoreOrder({
+          payment_status: 'paid',
+          payment_method: 'online',
+          payment_id: response.razorpay_payment_id || `PAY-${Date.now().toString().slice(-6)}`,
+          razorpay_order_id: response.razorpay_order_id || '',
+          razorpay_signature: response.razorpay_signature || '',
         });
-        rzp.open();
-      } catch (rzpErr: any) {
+      },
+      modal: {
+        ondismiss: () => {
+          setIsSubmitting(false);
+        },
+      },
+    };
+
+    try {
+      const rzp = new (window as any).Razorpay(options);
+      rzp.on('payment.failed', (failResp: any) => {
         setIsSubmitting(false);
-        setCheckoutError(rzpErr?.message || 'Error opening Razorpay payment window.');
-      }
-    } else {
-      // Pay at Counter
-      await submitInStoreOrder({
-        payment_status: 'unpaid',
-        payment_method: 'cash',
-        payment_id: '',
+        setCheckoutError(failResp?.error?.description || 'Payment failed or cancelled. Please try again.');
       });
+      rzp.open();
+    } catch (rzpErr: any) {
+      setIsSubmitting(false);
+      setCheckoutError(rzpErr?.message || 'Error opening Razorpay payment window.');
     }
   };
 
@@ -1325,8 +1332,11 @@ export default function OrderPageClient() {
                 />
               </div>
 
+              {/* POS Style Add-ons & Menu Pairings */}
+              <RecommendationsRow />
+
               {/* Customer Info Form */}
-              <form onSubmit={handleStartPayment} className="space-y-3 pt-2 border-t border-[var(--ks-gold-hairline)]">
+              <form onSubmit={handleStartPayment} className="space-y-3 pt-2.5 border-t border-[var(--ks-gold-hairline)]">
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   <div>
                     <label className="text-[11px] text-[var(--ks-text-muted)] block mb-1">
@@ -1337,7 +1347,7 @@ export default function OrderPageClient() {
                       value={customerName}
                       onChange={(e) => setCustomerName(e.target.value)}
                       placeholder="e.g. Ramesh"
-                      className="w-full bg-[var(--ks-lacquer-black)] border border-[var(--ks-gold-hairline)] rounded-[3px] px-3 py-2 text-xs text-[var(--ks-champagne)] focus:outline-none focus:border-[var(--ks-kinpaku)]"
+                      className="w-full bg-[var(--ks-lacquer-black)] border border-[var(--ks-gold-hairline)] rounded-[4px] px-3 py-2 text-xs sm:text-sm text-[var(--ks-champagne)] focus:outline-none focus:border-[var(--ks-kinpaku)]"
                       required
                     />
                   </div>
@@ -1346,21 +1356,31 @@ export default function OrderPageClient() {
                     <label className="text-[11px] text-[var(--ks-text-muted)] block mb-1">
                       10-Digit Mobile # <strong className="text-[var(--ks-kinpaku)]">*</strong>
                     </label>
-                    <input
-                      type="tel"
-                      value={customerPhone}
-                      onChange={(e) => setCustomerPhone(e.target.value)}
-                      placeholder="e.g. 9845012345"
-                      className="w-full bg-[var(--ks-lacquer-black)] border border-[var(--ks-gold-hairline)] rounded-[3px] px-3 py-2 text-xs text-[var(--ks-champagne)] focus:outline-none focus:border-[var(--ks-kinpaku)]"
-                      required
-                    />
+                    <div className="relative">
+                      <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-xs text-[var(--ks-text-muted)] font-mono pointer-events-none select-none">
+                        +91
+                      </span>
+                      <input
+                        type="tel"
+                        maxLength={10}
+                        inputMode="numeric"
+                        value={customerPhone}
+                        onChange={(e) => {
+                          const val = e.target.value.replace(/\D/g, '').slice(0, 10);
+                          setCustomerPhone(val);
+                        }}
+                        placeholder="9845012345"
+                        className="w-full bg-[var(--ks-lacquer-black)] border border-[var(--ks-gold-hairline)] rounded-[4px] pl-10 pr-3 py-2 text-xs sm:text-sm text-[var(--ks-champagne)] focus:outline-none focus:border-[var(--ks-kinpaku)] font-mono"
+                        required
+                      />
+                    </div>
                   </div>
                 </div>
 
-                {/* Order Type Choice (Dine-In / Takeaway) */}
+                {/* Order Type Choice (Dine-In default / Takeaway) */}
                 <div className="space-y-1.5">
                   <label className="text-[11px] text-[var(--ks-text-muted)] block">
-                    Order Type:
+                    Order Fulfillment:
                   </label>
                   <div className="grid grid-cols-2 gap-2">
                     <button
@@ -1390,57 +1410,31 @@ export default function OrderPageClient() {
                   </div>
                 </div>
 
-                {/* Payment Selection */}
+                {/* Payment Selection - Online Only */}
                 <div className="space-y-1.5">
                   <label className="text-[11px] text-[var(--ks-text-muted)] block">
-                    Choose Payment Option:
+                    Payment Mode:
                   </label>
-                  <div className="grid grid-cols-2 gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setPaymentMethod('online')}
-                      className={`p-2.5 rounded-[4px] border text-left flex flex-col justify-between transition-colors ${
-                        paymentMethod === 'online'
-                          ? 'bg-[var(--ks-lacquer-deep)] border-[var(--ks-kinpaku)] text-[var(--ks-champagne)]'
-                          : 'bg-[var(--ks-lacquer-black)] border-[var(--ks-gold-hairline)] text-[var(--ks-text-muted)]'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between">
-                        <span className="font-bold flex items-center gap-1.5 text-[var(--ks-kinpaku)]">
-                          <Sparkles className="w-3.5 h-3.5" />
-                          Pay Online
-                        </span>
-                        <span className="text-[10px] px-1 py-0.5 rounded bg-[oklch(70%_0.12_188_/_0.2)] text-[var(--ks-patina)] font-mono font-bold">
-                          +2% Fee
-                        </span>
+                  <div className="p-3 rounded-[6px] border border-[var(--ks-kinpaku)] bg-[var(--ks-lacquer-black)] ring-1 ring-[var(--ks-kinpaku)]/20 flex items-center justify-between">
+                    <div className="flex items-center gap-2.5">
+                      <div className="w-8 h-8 rounded-full bg-[var(--ks-raised-lacquer)] border border-[var(--ks-kinpaku)]/40 flex items-center justify-center text-[var(--ks-kinpaku)]">
+                        <Sparkles className="w-4 h-4" />
                       </div>
-                      <span className="text-[10px] text-[var(--ks-text-muted)] mt-1">
-                        UPI, GPay, PhonePe, Cards
-                      </span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => setPaymentMethod('cash')}
-                      className={`p-2.5 rounded-[4px] border text-left flex flex-col justify-between transition-colors ${
-                        paymentMethod === 'cash'
-                          ? 'bg-[var(--ks-lacquer-deep)] border-[var(--ks-kinpaku)] text-[var(--ks-champagne)]'
-                          : 'bg-[var(--ks-lacquer-black)] border-[var(--ks-gold-hairline)] text-[var(--ks-text-muted)]'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between">
-                        <span className="font-bold flex items-center gap-1.5 text-[var(--ks-champagne)]">
-                          <Banknote className="w-3.5 h-3.5" />
-                          Pay at Counter
-                        </span>
-                        <span className="text-[10px] px-1 py-0.5 rounded bg-[var(--ks-graphite)] text-[var(--ks-text-muted)] font-mono">
-                          ₹0 Fee
-                        </span>
+                      <div>
+                        <div className="flex items-center gap-2">
+                          <span className="text-xs font-bold text-[var(--ks-champagne)]">Pay Online (Razorpay)</span>
+                          <span className="text-[9px] px-1.5 py-0.2 rounded bg-[oklch(70%_0.12_188_/_0.2)] text-[var(--ks-patina)] font-mono font-bold">
+                            Instant KOT
+                          </span>
+                        </div>
+                        <p className="text-[10px] text-[var(--ks-text-muted)] mt-0.5">
+                          UPI, GPay, PhonePe, Cards & NetBanking
+                        </p>
                       </div>
-                      <span className="text-[10px] text-[var(--ks-text-muted)] mt-1">
-                        Cash or UPI upon arrival
-                      </span>
-                    </button>
+                    </div>
+                    <span className="text-[10px] text-[var(--ks-kinpaku)] font-mono font-semibold shrink-0">
+                      +2% Fee
+                    </span>
                   </div>
                 </div>
 
@@ -1497,14 +1491,12 @@ export default function OrderPageClient() {
                   <button
                     type="submit"
                     disabled={isSubmitting}
-                    className="w-full ks-btn-primary py-3 text-xs rounded-[3px] font-bold flex items-center justify-center gap-2 mt-2"
+                    className="w-full ks-btn-primary py-3 text-xs sm:text-sm rounded-[4px] font-bold flex items-center justify-center gap-2 mt-2 shadow-md"
                   >
                     {isSubmitting ? (
                       <span>Processing Order & KOT...</span>
-                    ) : paymentMethod === 'online' ? (
-                      <span>Pay ₹{total} via Razorpay & Send to Kitchen →</span>
                     ) : (
-                      <span>Confirm Order (Pay ₹{total} at Counter) →</span>
+                      <span>Pay ₹{total} via Razorpay & Send to Kitchen →</span>
                     )}
                   </button>
                 )}

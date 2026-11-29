@@ -114,17 +114,24 @@ function getCandidateDataDirs(string $dataDir): array {
 $candidateDirs = getCandidateDataDirs($dataDir);
 
 // Record live POS heartbeat whenever authenticated request reaches sync endpoint
+// Only throttle writing to disk if last write was within 10 seconds to avoid unnecessary disk I/O on every order poll
 $nowTime = time();
-$hbPayload = json_encode([
-    'last_seen' => $nowTime,
-    'last_seen_iso' => date('c', $nowTime),
-    'action' => $action ?: 'push_sync',
-    'ip' => $_SERVER['REMOTE_ADDR'] ?? '',
-], JSON_UNESCAPED_SLASHES);
+$hbFile = $dataDir . '/pos_heartbeat.json';
+$lastHbWrite = file_exists($hbFile) ? (int)@filemtime($hbFile) : 0;
 
-foreach ($candidateDirs as $cDir) {
-    if (is_dir($cDir)) {
-        @file_put_contents($cDir . '/pos_heartbeat.json', $hbPayload, LOCK_EX);
+if (($nowTime - $lastHbWrite) >= 10 || $action === 'set_store_status') {
+    $hbPayload = json_encode([
+        'last_seen' => $nowTime,
+        'last_seen_iso' => date('c', $nowTime),
+        'action' => $action ?: 'push_sync',
+        'ip' => $_SERVER['REMOTE_ADDR'] ?? '',
+    ], JSON_UNESCAPED_SLASHES);
+
+    @file_put_contents($hbFile, $hbPayload, LOCK_EX);
+    foreach ($candidateDirs as $cDir) {
+        if ($cDir !== $dataDir && is_dir($cDir)) {
+            @file_put_contents($cDir . '/pos_heartbeat.json', $hbPayload, LOCK_EX);
+        }
     }
 }
 
@@ -153,6 +160,8 @@ if ($action === 'set_store_status') {
         @file_put_contents($cDir . '/store_status.json', json_encode($storeStatus, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE), LOCK_EX);
         if (!$isOpen) {
             @file_put_contents($cDir . '/pos_heartbeat.json', json_encode(['last_seen' => 0, 'last_seen_iso' => null, 'action' => 'closed'], JSON_UNESCAPED_SLASHES), LOCK_EX);
+        } else {
+            @file_put_contents($cDir . '/pos_heartbeat.json', json_encode(['last_seen' => time(), 'last_seen_iso' => date('c'), 'action' => 'open'], JSON_UNESCAPED_SLASHES), LOCK_EX);
         }
     }
 
@@ -371,28 +380,38 @@ $data['status'] = 'active';
 
 // Save separate menu catalog if present
 if (isset($data['menu_catalog']) && is_array($data['menu_catalog'])) {
-    $menuFile = $dataDir . '/menu_catalog.json';
     $menuCatalog = [
         'synced_at' => date('c'),
         'store_name' => $data['store']['name'] ?? $config['store_name'] ?? 'FloCafe',
         'categories' => $data['menu_catalog']['categories'] ?? [],
         'items' => $data['menu_catalog']['items'] ?? [],
     ];
-    @file_put_contents($menuFile, json_encode($menuCatalog, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE), LOCK_EX);
+    $menuEncoded = json_encode($menuCatalog, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+    foreach ($candidateDirs as $cDir) {
+        if (!is_dir($cDir)) {
+            @mkdir($cDir, 0755, true);
+        }
+        @file_put_contents($cDir . '/menu_catalog.json', $menuEncoded, LOCK_EX);
+    }
 }
 
 // Save separate store status if present
 if (isset($data['store_status']) && is_array($data['store_status'])) {
-    $statusFile = $dataDir . '/store_status.json';
     $storeStatus = [
         'synced_at' => date('c'),
         'last_heartbeat' => time(),
         'is_open' => !empty($data['store_status']['is_open']),
-        'status_text' => $data['store_status']['status_text'] ?? ($data['store_status']['is_open'] ? 'Open' : 'Closed'),
-        'message' => $data['store_status']['message'] ?? '',
+        'status_text' => $data['store_status']['status_text'] ?? ($data['store_status']['is_open'] ? 'Open Now' : 'Currently Closed'),
+        'message' => $data['store_status']['message'] ?? ($data['store_status']['is_open'] ? 'Kitchen Active & Accepting Orders' : 'Restaurant POS is closed.'),
         'opening_hours' => $data['store_status']['opening_hours'] ?? null,
     ];
-    @file_put_contents($statusFile, json_encode($storeStatus, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE), LOCK_EX);
+    $statusEncoded = json_encode($storeStatus, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+    foreach ($candidateDirs as $cDir) {
+        if (!is_dir($cDir)) {
+            @mkdir($cDir, 0755, true);
+        }
+        @file_put_contents($cDir . '/store_status.json', $statusEncoded, LOCK_EX);
+    }
 }
 
 // Synchronize order sequence counter from POS orders
@@ -446,6 +465,12 @@ if ($encoded === false) {
 
 // Use file_put_contents with LOCK_EX for race-condition-free writes
 $bytesWritten = @file_put_contents($dataFile, $encoded, LOCK_EX);
+foreach ($candidateDirs as $cDir) {
+    if (!is_dir($cDir)) {
+        @mkdir($cDir, 0755, true);
+    }
+    @file_put_contents($cDir . '/live_data.json', $encoded, LOCK_EX);
+}
 if ($bytesWritten === false) {
     http_response_code(500);
     echo json_encode([

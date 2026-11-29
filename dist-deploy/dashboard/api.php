@@ -30,12 +30,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
 }
 
 header('Content-Type: application/json; charset=utf-8');
-header('Cache-Control: no-cache, no-store, must-revalidate');
-header('Pragma: no-cache');
-header('Expires: 0');
 
 $action = $_GET['action'] ?? ($_POST['action'] ?? 'data');
 $dataDir = __DIR__ . '/data';
+
+// Set aggressive caching for static catalog and payment config to eliminate server hits
+if ($action === 'menu') {
+    header('Cache-Control: public, max-age=15, stale-while-revalidate=30');
+} elseif ($action === 'payment_config') {
+    header('Cache-Control: public, max-age=60, stale-while-revalidate=120');
+} else {
+    header('Cache-Control: no-cache, no-store, must-revalidate');
+    header('Pragma: no-cache');
+    header('Expires: 0');
+}
 
 /** Candidate data directories across root, dashboard, and sharedhost-mobile deployments */
 function getCandidateDataDirs(string $dataDir): array {
@@ -54,8 +62,8 @@ function getCandidateDataDirs(string $dataDir): array {
 
 /**
  * Evaluates live restaurant open/closed status based on active POS heartbeat.
- * FloCafe POS polls sync.php every 4 seconds when online.
- * Uses a safe 180s (3-minute) window to handle network jitter without false closures.
+ * FloCafe POS polls sync.php every 4 seconds and pushes snapshots when online.
+ * Uses a safe 300s (5-minute) window to handle network jitter without false closures.
  */
 function resolveDynamicStoreStatus(string $dataDir, array $config): array {
     $candidateDirs = getCandidateDataDirs($dataDir);
@@ -63,6 +71,7 @@ function resolveDynamicStoreStatus(string $dataDir, array $config): array {
     $manualOpen = true;
     $statusMessage = '';
     $openingHours = null;
+    $latestStatusTime = 0;
 
     foreach ($candidateDirs as $dir) {
         $hbFile = $dir . '/pos_heartbeat.json';
@@ -78,26 +87,75 @@ function resolveDynamicStoreStatus(string $dataDir, array $config): array {
             $stRaw = @file_get_contents($stFile);
             $stData = json_decode($stRaw ?: '[]', true);
             if (is_array($stData)) {
-                if (isset($stData['is_open'])) {
-                    $manualOpen = !empty($stData['is_open']);
+                $fileTime = 0;
+                if (!empty($stData['synced_at'])) {
+                    $fileTime = strtotime($stData['synced_at']) ?: 0;
                 }
-                if (!empty($stData['last_heartbeat'])) {
-                    $lastHeartbeat = max($lastHeartbeat, (int)$stData['last_heartbeat']);
+                if ($fileTime === 0 && !empty($stData['last_heartbeat'])) {
+                    $fileTime = (int)$stData['last_heartbeat'];
                 }
-                if (!empty($stData['message'])) {
-                    $statusMessage = $stData['message'];
+                if ($fileTime === 0) {
+                    $fileTime = (int)@filemtime($stFile);
                 }
-                if (!empty($stData['opening_hours'])) {
-                    $openingHours = $stData['opening_hours'];
+                if ($fileTime >= $latestStatusTime) {
+                    $latestStatusTime = $fileTime;
+                    if (isset($stData['is_open'])) {
+                        $manualOpen = !empty($stData['is_open']);
+                    }
+                    if (!empty($stData['last_heartbeat'])) {
+                        $lastHeartbeat = max($lastHeartbeat, (int)$stData['last_heartbeat']);
+                    }
+                    $statusMessage = $stData['message'] ?? '';
+                    if (!empty($stData['opening_hours'])) {
+                        $openingHours = $stData['opening_hours'];
+                    }
+                }
+            }
+        }
+
+        $ldFile = $dir . '/live_data.json';
+        if (file_exists($ldFile)) {
+            $ldRaw = @file_get_contents($ldFile);
+            $ldData = json_decode($ldRaw ?: '[]', true);
+            if (is_array($ldData)) {
+                $ldTime = 0;
+                if (!empty($ldData['server_received_at'])) {
+                    $ldTime = strtotime($ldData['server_received_at']) ?: 0;
+                } elseif (!empty($ldData['synced_at'])) {
+                    $ldTime = strtotime($ldData['synced_at']) ?: 0;
+                } else {
+                    $ldTime = (int)@filemtime($ldFile);
+                }
+                if ($ldTime > $lastHeartbeat) {
+                    $lastHeartbeat = $ldTime;
+                }
+                if (!empty($ldData['store_status']) && is_array($ldData['store_status']) && $ldTime >= $latestStatusTime) {
+                    $latestStatusTime = $ldTime;
+                    if (isset($ldData['store_status']['is_open'])) {
+                        $manualOpen = !empty($ldData['store_status']['is_open']);
+                    }
+                    if (!empty($ldData['store_status']['message'])) {
+                        $statusMessage = $ldData['store_status']['message'];
+                    }
+                    if (!empty($ldData['store_status']['opening_hours'])) {
+                        $openingHours = $ldData['store_status']['opening_hours'];
+                    }
                 }
             }
         }
     }
 
     // POS heartbeat freshness: the local POS polls `get_orders` every 4 seconds when running.
-    // 180 seconds window accommodates minor network jitter while closing cleanly within 3 minutes of power off.
-    $heartbeatMaxAgeSeconds = 180;
-    $isPosOnline = ($lastHeartbeat > 0) && ((time() - $lastHeartbeat) <= $heartbeatMaxAgeSeconds);
+    // 300 seconds window accommodates network latency and jitter without false closures.
+    $heartbeatMaxAgeSeconds = 300;
+    $timeDiff = time() - $lastHeartbeat;
+    $isPosOnline = ($lastHeartbeat > 0) && ($timeDiff >= -60) && ($timeDiff <= $heartbeatMaxAgeSeconds);
+
+    // If POS is online, any stale shutdown message is obsolete
+    if ($isPosOnline && (empty($statusMessage) || stripos($statusMessage, 'POS is closed') !== false || stripos($statusMessage, 'POS is offline') !== false)) {
+        $manualOpen = true;
+        $statusMessage = 'Kitchen Active & Accepting Orders';
+    }
 
     // Dynamic Store Open condition:
     // Store is OPEN ONLY IF:
@@ -130,7 +188,6 @@ function resolveDynamicStoreStatus(string $dataDir, array $config): array {
 // PUBLIC ENDPOINT 1: FETCH DYNAMIC MENU & STORE STATUS
 // ==========================================
 if ($action === 'menu') {
-    $menuFile = $dataDir . '/menu_catalog.json';
     $dynamicStatus = resolveDynamicStoreStatus($dataDir, $config);
 
     $catalog = [
@@ -151,15 +208,30 @@ if ($action === 'menu') {
         'synced_at' => null,
     ];
 
-    if (file_exists($menuFile)) {
-        $menuRaw = @file_get_contents($menuFile);
-        $menuData = json_decode($menuRaw ?: '[]', true);
-        if (is_array($menuData)) {
-            $catalog['categories'] = $menuData['categories'] ?? [];
-            $catalog['items'] = $menuData['items'] ?? [];
-            $catalog['synced_at'] = $menuData['synced_at'] ?? null;
-            if (!empty($menuData['store_name'])) {
-                $catalog['store_name'] = $menuData['store_name'];
+    $candidateDirs = getCandidateDataDirs($dataDir);
+    $latestMenuTime = 0;
+    foreach ($candidateDirs as $dir) {
+        $menuFile = $dir . '/menu_catalog.json';
+        if (file_exists($menuFile)) {
+            $menuRaw = @file_get_contents($menuFile);
+            $menuData = json_decode($menuRaw ?: '[]', true);
+            if (is_array($menuData) && (!empty($menuData['items']) || !empty($menuData['categories']))) {
+                $mTime = 0;
+                if (!empty($menuData['synced_at'])) {
+                    $mTime = strtotime($menuData['synced_at']) ?: 0;
+                }
+                if ($mTime === 0) {
+                    $mTime = (int)@filemtime($menuFile);
+                }
+                if ($mTime >= $latestMenuTime) {
+                    $latestMenuTime = $mTime;
+                    $catalog['categories'] = $menuData['categories'] ?? [];
+                    $catalog['items'] = $menuData['items'] ?? [];
+                    $catalog['synced_at'] = $menuData['synced_at'] ?? null;
+                    if (!empty($menuData['store_name'])) {
+                        $catalog['store_name'] = $menuData['store_name'];
+                    }
+                }
             }
         }
     }

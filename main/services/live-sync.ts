@@ -773,22 +773,58 @@ function restartLiveSyncTimer(): void {
 /** Initialize Live Sync service on server startup */
 export function initLiveSync(): void {
   restartLiveSyncTimer();
+  void notifyStoreOpeningOnStartup();
   void pushLiveSync();
   console.log('[LiveSync] Service initialized and initial live snapshot pushed');
 }
 
+/** Notify shared host that POS is open and online ordering is active */
+export async function notifyStoreOpeningOnStartup(): Promise<void> {
+  try {
+    const config = getLiveSyncConfig();
+    if (!config.enabled || !config.syncUrl || !config.apiKey) return;
+    const syncUrl = normalizeLiveSyncUrl(config.syncUrl);
+    if (!syncUrl) return;
+
+    const openEndpoint = syncUrl.includes('?')
+      ? `${syncUrl}&action=set_store_status&key=${encodeURIComponent(config.apiKey)}`
+      : `${syncUrl}?action=set_store_status&key=${encodeURIComponent(config.apiKey)}`;
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 4000);
+    await fetch(openEndpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-API-Key': config.apiKey,
+      },
+      body: JSON.stringify({
+        is_open: true,
+        status_text: 'Open Now',
+        message: 'Kitchen Active & Accepting Orders',
+        api_key: config.apiKey,
+      }),
+      signal: controller.signal,
+    });
+    clearTimeout(timeout);
+    console.log('[LiveSync] Notified shared host that POS is open');
+  } catch {
+    // Non-fatal on startup
+  }
+}
+
 /** Notify shared host that POS is closing and online ordering should be paused */
 export async function notifyStoreClosingOnShutdown(): Promise<void> {
-  const config = getLiveSyncConfig();
-  if (!config.enabled || !config.syncUrl || !config.apiKey) return;
-  const syncUrl = normalizeLiveSyncUrl(config.syncUrl);
-  if (!syncUrl) return;
-
-  const closeEndpoint = syncUrl.includes('?')
-    ? `${syncUrl}&action=set_store_status&key=${encodeURIComponent(config.apiKey)}`
-    : `${syncUrl}?action=set_store_status&key=${encodeURIComponent(config.apiKey)}`;
-
   try {
+    const config = getLiveSyncConfig();
+    if (!config.enabled || !config.syncUrl || !config.apiKey) return;
+    const syncUrl = normalizeLiveSyncUrl(config.syncUrl);
+    if (!syncUrl) return;
+
+    const closeEndpoint = syncUrl.includes('?')
+      ? `${syncUrl}&action=set_store_status&key=${encodeURIComponent(config.apiKey)}`
+      : `${syncUrl}?action=set_store_status&key=${encodeURIComponent(config.apiKey)}`;
+
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 1500);
     await fetch(closeEndpoint, {
