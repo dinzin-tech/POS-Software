@@ -1,3 +1,4 @@
+import * as crypto from 'crypto';
 import {
   dateStampInTimezone,
   dayBoundsInTimezone,
@@ -28,6 +29,37 @@ let orderPollTimer: NodeJS.Timeout | null = null;
 let debounceTimer: NodeJS.Timeout | null = null;
 let isPushing = false;
 let isPollingOrders = false;
+
+const COMPARISON_CACHE_TTL_MS = 5 * 60_000;
+type RangeSalesSummary = {
+  gross_sales: number;
+  refunds: number;
+  net_sales: number;
+  discounts: number;
+  taxes: number;
+  food_sales: number;
+  service_charges: number;
+  delivery_charges: number;
+  bill_count: number;
+  avg_bill: number;
+  discount_bills_count: number;
+};
+let comparisonCache: {
+  key: string;
+  yesterday: RangeSalesSummary;
+  week: RangeSalesSummary;
+  month: RangeSalesSummary;
+  cachedAt: number;
+} | null = null;
+let lastPushedMenuHash: string | null = null;
+let lastPushedMenuUrl: string | null = null;
+
+/** Reset in-memory live sync caches (useful when settings change or in tests) */
+export function resetLiveSyncCaches(): void {
+  comparisonCache = null;
+  lastPushedMenuHash = null;
+  lastPushedMenuUrl = null;
+}
 
 /** Ensure sync URL points to the sync.php receiving endpoint */
 export function normalizeLiveSyncUrl(rawUrl: string): string {
@@ -81,6 +113,9 @@ export function updateLiveSyncConfig(patch: Partial<LiveSyncConfig>): LiveSyncCo
 
   if (Object.keys(entries).length > 0) {
     upsertSettings(entries);
+    if (patch.syncUrl !== undefined || patch.apiKey !== undefined) {
+      resetLiveSyncCaches();
+    }
   }
 
   // Restart timer if running
@@ -115,8 +150,8 @@ function resolveStoreCurrencySymbol(): string {
   }
 }
 
-/** Build full live snapshot payload to push to shared hosting */
-export function buildLiveSyncPayload(): Record<string, unknown> {
+/** Build live snapshot payload to push to shared hosting */
+export function buildLiveSyncPayload(options?: { includeMenu?: boolean }): Record<string, unknown> {
   const db = getDatabase();
   const timezone = resolveStoreTimezone();
   const startTime = tenantBusinessDayStartTime();
@@ -185,9 +220,30 @@ export function buildLiveSyncPayload(): Record<string, unknown> {
   }
 
   const todayMetrics = queryRangeSales(dayStart, dayEnd);
-  const yesterdayMetrics = queryRangeSales(yesterdayStart, yesterdayEnd);
-  const weekMetrics = queryRangeSales(weekStart, dayEnd);
-  const monthMetrics = queryRangeSales(monthStart, dayEnd);
+  const compKey = `${today}|${startTime}|${timezone}|${tenantCurrency}`;
+  const nowMs = Date.now();
+  let yesterdayMetrics: RangeSalesSummary;
+  let weekMetrics: RangeSalesSummary;
+  let monthMetrics: RangeSalesSummary;
+
+  if (comparisonCache && comparisonCache.key === compKey && (nowMs - comparisonCache.cachedAt) < COMPARISON_CACHE_TTL_MS) {
+    yesterdayMetrics = comparisonCache.yesterday;
+    weekMetrics = comparisonCache.week;
+    monthMetrics = comparisonCache.month;
+  } else {
+    yesterdayMetrics = (comparisonCache && comparisonCache.key === compKey)
+      ? comparisonCache.yesterday
+      : queryRangeSales(yesterdayStart, yesterdayEnd);
+    weekMetrics = queryRangeSales(weekStart, dayEnd);
+    monthMetrics = queryRangeSales(monthStart, dayEnd);
+    comparisonCache = {
+      key: compKey,
+      yesterday: yesterdayMetrics,
+      week: weekMetrics,
+      month: monthMetrics,
+      cachedAt: nowMs,
+    };
+  }
 
   // Growth vs yesterday
   const diffVsYesterday = todayMetrics.net_sales - yesterdayMetrics.net_sales;
@@ -454,6 +510,10 @@ export function buildLiveSyncPayload(): Record<string, unknown> {
   const storeAddress = getSettingValue('address') || '';
   const storePhone = getSettingValue('phone') || '';
 
+  const menuCatalog = buildMenuCatalog(db);
+  const menuHash = crypto.createHash('sha256').update(JSON.stringify(menuCatalog)).digest('hex');
+  const shouldIncludeMenu = options?.includeMenu === true || (options?.includeMenu !== false && menuHash !== lastPushedMenuHash);
+
   return {
     status: 'active',
     synced_at: new Date().toISOString(),
@@ -539,7 +599,8 @@ export function buildLiveSyncPayload(): Record<string, unknown> {
     })),
     recent_bills: recentBills,
     hourly_sales: hourlySales,
-    menu_catalog: buildMenuCatalog(db),
+    menu_hash: menuHash,
+    ...(shouldIncludeMenu ? { menu_catalog: menuCatalog } : {}),
     store_status: getStoreStatus(db),
     order_sequence: (() => {
       try {
@@ -586,13 +647,14 @@ export async function pushLiveSync(options?: {
 
   isPushing = true;
   try {
-    const payload = buildLiveSyncPayload();
+    const forceMenu = Boolean(options?.force) || lastPushedMenuUrl !== url;
+    const payload = buildLiveSyncPayload({ includeMenu: forceMenu ? true : undefined });
+    const sentMenuHash = typeof payload.menu_hash === 'string' ? payload.menu_hash : null;
 
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 12000);
 
-    const syncUrlWithKey = url.includes('?') ? `${url}&key=${encodeURIComponent(key)}` : `${url}?key=${encodeURIComponent(key)}`;
-    const res = await fetch(syncUrlWithKey, {
+    const res = await fetch(url, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -641,6 +703,11 @@ export async function pushLiveSync(options?: {
       return { ok: false, message: errMsg };
     }
 
+    if (sentMenuHash) {
+      lastPushedMenuHash = sentMenuHash;
+      lastPushedMenuUrl = url;
+    }
+
     const nowIso = new Date().toISOString();
     upsertSettings({
       live_sync_last_at: nowIso,
@@ -673,11 +740,11 @@ export async function testLiveSyncConnection(rawUrl: string, rawKey: string): Pr
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 8000);
 
-    const testUrl = url.includes('?') ? `${url}&key=${encodeURIComponent(key)}` : `${url}?key=${encodeURIComponent(key)}`;
-    const res = await fetch(testUrl, {
+    const res = await fetch(url, {
       method: 'GET',
       headers: {
         'X-API-Key': key,
+        'Authorization': `Bearer ${key}`,
       },
       signal: controller.signal,
     });
@@ -787,8 +854,8 @@ export async function notifyStoreOpeningOnStartup(): Promise<void> {
     if (!syncUrl) return;
 
     const openEndpoint = syncUrl.includes('?')
-      ? `${syncUrl}&action=set_store_status&key=${encodeURIComponent(config.apiKey)}`
-      : `${syncUrl}?action=set_store_status&key=${encodeURIComponent(config.apiKey)}`;
+      ? `${syncUrl}&action=set_store_status`
+      : `${syncUrl}?action=set_store_status`;
 
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 4000);
@@ -797,6 +864,7 @@ export async function notifyStoreOpeningOnStartup(): Promise<void> {
       headers: {
         'Content-Type': 'application/json',
         'X-API-Key': config.apiKey,
+        'Authorization': `Bearer ${config.apiKey}`,
       },
       body: JSON.stringify({
         is_open: true,
@@ -822,8 +890,8 @@ export async function notifyStoreClosingOnShutdown(): Promise<void> {
     if (!syncUrl) return;
 
     const closeEndpoint = syncUrl.includes('?')
-      ? `${syncUrl}&action=set_store_status&key=${encodeURIComponent(config.apiKey)}`
-      : `${syncUrl}?action=set_store_status&key=${encodeURIComponent(config.apiKey)}`;
+      ? `${syncUrl}&action=set_store_status`
+      : `${syncUrl}?action=set_store_status`;
 
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 1500);
@@ -832,6 +900,7 @@ export async function notifyStoreClosingOnShutdown(): Promise<void> {
       headers: {
         'Content-Type': 'application/json',
         'X-API-Key': config.apiKey,
+        'Authorization': `Bearer ${config.apiKey}`,
       },
       body: JSON.stringify({
         is_open: false,
@@ -862,6 +931,7 @@ export function stopLiveSync(): void {
     clearTimeout(debounceTimer);
     debounceTimer = null;
   }
+  resetLiveSyncCaches();
   void notifyStoreClosingOnShutdown().catch(() => {});
   console.log('[LiveSync] Service stopped');
 }

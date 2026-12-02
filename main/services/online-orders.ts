@@ -627,15 +627,13 @@ export async function ingestOnlineOrder(raw: RawOnlineOrder): Promise<{ ok: bool
     if (!publishEndpoint.includes('action=')) {
       publishEndpoint += (publishEndpoint.includes('?') ? '&' : '?') + 'action=publish_receipt';
     }
-    if (!publishEndpoint.includes('key=')) {
-      publishEndpoint += `&key=${encodeURIComponent(apiKey)}`;
-    }
 
     fetch(publishEndpoint, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'X-API-Key': apiKey,
+        'Authorization': `Bearer ${apiKey}`,
       },
       body: JSON.stringify(receiptPayload),
       signal: AbortSignal.timeout(4000),
@@ -737,32 +735,56 @@ export async function ingestOnlineOrder(raw: RawOnlineOrder): Promise<{ ok: bool
   return { ok: true, orderId: createdOrderId, orderNumber: createdOrderNumber };
 }
 
+let lastOrdersEtag: string | null = null;
+let lastOrdersModified: string | null = null;
+let lastOrdersSyncUrl: string | null = null;
+
 /** Poll pending online orders from shared host, process them, and send back acknowledgment */
 export async function pollOnlineOrders(syncUrl: string, apiKey: string): Promise<number> {
   if (!syncUrl || !apiKey) return 0;
 
+  if (lastOrdersSyncUrl !== syncUrl) {
+    lastOrdersSyncUrl = syncUrl;
+    lastOrdersEtag = null;
+    lastOrdersModified = null;
+  }
+
   try {
     const fetchUrl = syncUrl.includes('?')
-      ? `${syncUrl}&action=get_orders&key=${encodeURIComponent(apiKey)}`
-      : `${syncUrl}?action=get_orders&key=${encodeURIComponent(apiKey)}`;
+      ? `${syncUrl}&action=get_orders`
+      : `${syncUrl}?action=get_orders`;
 
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 7000);
 
+    const headers: Record<string, string> = {
+      'X-API-Key': apiKey,
+      'Authorization': `Bearer ${apiKey}`,
+    };
+    if (lastOrdersEtag) headers['If-None-Match'] = lastOrdersEtag;
+    if (lastOrdersModified) headers['If-Modified-Since'] = lastOrdersModified;
+
     const res = await fetch(fetchUrl, {
       method: 'GET',
-      headers: {
-        'X-API-Key': apiKey,
-      },
+      headers,
       signal: controller.signal,
     });
 
     clearTimeout(timeout);
 
+    if (res.status === 304) {
+      return 0;
+    }
+
     if (!res.ok) {
       console.warn(`[OnlineOrders] Polling failed with HTTP ${res.status}: ${res.statusText}`);
       return 0;
     }
+
+    const etag = res.headers.get('etag');
+    const lastMod = res.headers.get('last-modified');
+    if (etag) lastOrdersEtag = etag;
+    if (lastMod) lastOrdersModified = lastMod;
 
     const data = (await res.json().catch(() => ({}))) as { ok?: boolean; orders?: RawOnlineOrder[] };
     const orders = data?.orders;
@@ -787,18 +809,21 @@ export async function pollOnlineOrders(syncUrl: string, apiKey: string): Promise
     // Acknowledge processed orders with shared host
     if (ackIds.length > 0) {
       const ackUrl = syncUrl.includes('?')
-        ? `${syncUrl}&action=ack_orders&key=${encodeURIComponent(apiKey)}`
-        : `${syncUrl}?action=ack_orders&key=${encodeURIComponent(apiKey)}`;
+        ? `${syncUrl}&action=ack_orders`
+        : `${syncUrl}?action=ack_orders`;
 
       await fetch(ackUrl, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'X-API-Key': apiKey,
+          'Authorization': `Bearer ${apiKey}`,
         },
         body: JSON.stringify({ order_ids: ackIds, api_key: apiKey }),
       }).catch((e) => console.warn('[OnlineOrders] Ack failed:', e?.message));
 
+      lastOrdersEtag = null;
+      lastOrdersModified = null;
       console.log(`[OnlineOrders] Acknowledged ${ackIds.length} processed order(s)`);
     }
 

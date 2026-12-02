@@ -176,17 +176,50 @@ if ($action === 'set_store_status') {
 
 // Action: GET ORDERS (Local POS polls for new online orders)
 if ($action === 'get_orders') {
-    $orders = [];
     $candidateFiles = [];
     foreach ($candidateDirs as $cDir) {
         $candidateFiles[] = $cDir . '/pending_orders.json';
     }
     $candidateFiles = array_unique($candidateFiles);
 
+    // Lightweight conditional check before reading/decoding JSON
+    $latestMtime = 0;
+    $fingerprintParts = [];
+    foreach ($candidateFiles as $filePath) {
+        if (file_exists($filePath)) {
+            $mtime = (int)@filemtime($filePath);
+            $size = (int)@filesize($filePath);
+            if ($mtime > $latestMtime) {
+                $latestMtime = $mtime;
+            }
+            $fingerprintParts[] = $filePath . ':' . $mtime . ':' . $size;
+        }
+    }
+    $etag = '"' . md5(implode('|', $fingerprintParts)) . '"';
+    header('ETag: ' . $etag);
+    if ($latestMtime > 0) {
+        header('Last-Modified: ' . gmdate('D, d M Y H:i:s', $latestMtime) . ' GMT');
+    }
+
+    $ifNoneMatch = trim((string)($_SERVER['HTTP_IF_NONE_MATCH'] ?? ''));
+    if ($ifNoneMatch !== '' && $ifNoneMatch === $etag) {
+        http_response_code(304);
+        exit;
+    }
+
+    $orders = [];
     $seen = [];
     foreach ($candidateFiles as $filePath) {
         if (file_exists($filePath)) {
-            $raw = @file_get_contents($filePath);
+            $raw = '';
+            $fp = @fopen($filePath, 'r');
+            if ($fp) {
+                if (@flock($fp, LOCK_SH)) {
+                    $raw = stream_get_contents($fp) ?: '';
+                    @flock($fp, LOCK_UN);
+                }
+                @fclose($fp);
+            }
             $decoded = json_decode($raw ?: '[]', true);
             if (is_array($decoded)) {
                 foreach ($decoded as $ord) {
@@ -315,20 +348,21 @@ if ($action === 'publish_receipt') {
     $aliasBill = !empty($payload['bill_number']) ? preg_replace('/[^a-zA-Z0-9_\-]/', '', (string)$payload['bill_number']) : '';
     $aliasOriginal = !empty($payload['original_token']) ? preg_replace('/[^a-zA-Z0-9_\-]/', '', (string)$payload['original_token']) : '';
 
+    $encodedReceipt = json_encode($payload, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
     foreach ($candidateDirs as $cDir) {
         $rDir = $cDir . '/receipts';
         if (!is_dir($rDir)) {
             @mkdir($rDir, 0755, true);
         }
-        @file_put_contents($rDir . '/' . $receiptId . '.json', json_encode($payload, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+        @file_put_contents($rDir . '/' . $receiptId . '.json', $encodedReceipt, LOCK_EX);
         if ($aliasNum !== '' && $aliasNum !== $receiptId) {
-            @file_put_contents($rDir . '/' . $aliasNum . '.json', json_encode($payload, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+            @file_put_contents($rDir . '/' . $aliasNum . '.json', $encodedReceipt, LOCK_EX);
         }
         if ($aliasBill !== '' && $aliasBill !== $receiptId) {
-            @file_put_contents($rDir . '/' . $aliasBill . '.json', json_encode($payload, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+            @file_put_contents($rDir . '/' . $aliasBill . '.json', $encodedReceipt, LOCK_EX);
         }
         if ($aliasOriginal !== '' && $aliasOriginal !== $receiptId && $aliasOriginal !== $aliasNum) {
-            @file_put_contents($rDir . '/' . $aliasOriginal . '.json', json_encode($payload, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+            @file_put_contents($rDir . '/' . $aliasOriginal . '.json', $encodedReceipt, LOCK_EX);
         }
     }
 
