@@ -42,11 +42,11 @@ if (!file_exists($htaccessFile)) {
     @file_put_contents($htaccessFile, "Order Allow,Deny\nDeny from all\n<FilesMatch \"\.(php)$\">\nAllow from all\n</FilesMatch>\n");
 }
 
-// 2. Auto-Clean Expired Receipts (Retention: 4 Days = 345,600 Seconds)
+// 2. Auto-Clean Expired Receipts probabilistically (~2% of requests) to avoid glob() on every customer view
 $retentionSeconds = 4 * 86400;
 $cutoffTime = time() - $retentionSeconds;
 
-if (is_dir($receiptsDir)) {
+if (is_dir($receiptsDir) && mt_rand(1, 50) === 1) {
     $allReceiptFiles = glob($receiptsDir . '/*.json');
     if ($allReceiptFiles) {
         foreach ($allReceiptFiles as $file) {

@@ -67,33 +67,30 @@ export function useLiveMenu(): LiveMenuState {
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
 
   const fetchLiveMenu = useCallback(async () => {
-    const defaultApiUrl = siteConfig.menuApiUrl || '/dashboard/api.php';
-    const candidateUrls = Array.from(new Set([
-      defaultApiUrl,
-      '/dashboard/api.php',
-      '/sharedhost-mobile/api.php',
-    ]));
+    const targetUrl = `${siteConfig.menuApiUrl || '/dashboard/api.php'}?action=menu`;
 
     try {
+      const res = await fetch(targetUrl, {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+        },
+      });
+
       let data: any = null;
-      for (const apiUrl of candidateUrls) {
-        try {
-          const targetUrl = apiUrl.includes('?') ? `${apiUrl}&action=menu` : `${apiUrl}?action=menu`;
-          const res = await fetch(targetUrl, {
-            method: 'GET',
-            headers: {
-              Accept: 'application/json',
-            },
-          });
-          if (res.ok) {
-            const parsed = await res.json().catch(() => null);
-            if (parsed && parsed.ok) {
-              data = parsed;
-              break;
-            }
-          }
-        } catch {
-          // try next candidate url
+      if (res.ok) {
+        data = await res.json().catch(() => null);
+      }
+
+      // If primary endpoint failed, try fallback
+      if (!data || !data.ok) {
+        const fallbackUrl = '/sharedhost-mobile/api.php?action=menu';
+        const fbRes = await fetch(fallbackUrl, {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+        }).catch(() => null);
+        if (fbRes?.ok) {
+          data = await fbRes.json().catch(() => null);
         }
       }
 
@@ -210,14 +207,28 @@ export function useLiveMenu(): LiveMenuState {
       void fetchLiveMenu();
     }, 0);
 
-    // Poll every 12 seconds for live POS online/store status updates
+    // Poll every 45 seconds for live POS online/store status updates only when tab is visible
     const interval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       void fetchLiveMenu();
-    }, 12000);
+    }, 45000);
+
+    // Refresh immediately when user returns to tab
+    const handleVisibilityChange = () => {
+      if (typeof document !== 'undefined' && !document.hidden) {
+        void fetchLiveMenu();
+      }
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
 
     return () => {
       clearTimeout(initialTimer);
       clearInterval(interval);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
     };
   }, [fetchLiveMenu]);
 

@@ -21,9 +21,13 @@ const {
   getLiveSyncConfig,
   updateLiveSyncConfig,
   buildLiveSyncPayload,
+  pushLiveSync,
+  resetLiveSyncCaches,
   testLiveSyncConnection,
   stopLiveSync,
 } = require('../main/services/live-sync');
+const { pollOnlineOrders } = require('../main/services/online-orders');
+const http = require('http');
 
 async function main() {
   const db = initTestDb();
@@ -70,6 +74,70 @@ async function main() {
     assertOrThrow(Array.isArray(payload.payment_methods), 'Payload payment_methods is an array');
     assertOrThrow(Array.isArray(payload.hourly_sales), 'Payload hourly_sales is an array');
     assertEqual(payload.hourly_sales.length, 24, 'Payload hourly_sales has 24 hours');
+    assertOrThrow(typeof payload.menu_hash === 'string' && payload.menu_hash.length === 64, 'Payload contains SHA-256 menu_hash');
+    assertOrThrow(payload.menu_catalog && typeof payload.menu_catalog === 'object', 'Payload includes menu_catalog initially');
+
+    // 4b. Test menu_catalog deduplication, header auth (no ?key= in URL), and 304 polling
+    const capturedRequests: { method: string; url: string; headers: Record<string, unknown>; body: any }[] = [];
+    let pollCount = 0;
+    const mockSyncServer = http.createServer((req: any, res: any) => {
+      let rawBody = '';
+      req.on('data', (chunk: Buffer) => { rawBody += chunk.toString(); });
+      req.on('end', () => {
+        const parsed = rawBody ? JSON.parse(rawBody) : null;
+        capturedRequests.push({ method: req.method, url: req.url, headers: req.headers, body: parsed });
+
+        if (req.url.includes('action=get_orders')) {
+          pollCount += 1;
+          if (pollCount === 1) {
+            res.writeHead(200, { 'Content-Type': 'application/json', 'ETag': '"orders-v1"' });
+            res.end(JSON.stringify({ ok: true, count: 0, orders: [] }));
+          } else {
+            res.writeHead(304);
+            res.end();
+          }
+          return;
+        }
+
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, message: 'Synced successfully' }));
+      });
+    });
+
+    await new Promise<void>((resolve) => mockSyncServer.listen(0, '127.0.0.1', () => resolve()));
+    const mockPort = (mockSyncServer.address() as any).port;
+    const mockSyncUrl = `http://127.0.0.1:${mockPort}/sync.php`;
+
+    try {
+      resetLiveSyncCaches();
+      updateLiveSyncConfig({ enabled: true, syncUrl: mockSyncUrl, apiKey: 'header_only_secret' });
+
+      const push1 = await pushLiveSync();
+      assertEqual(push1.ok, true, 'First pushLiveSync succeeds');
+      assertEqual(capturedRequests[0].url.includes('key='), false, 'pushLiveSync does not leak API key in URL query string');
+      assertEqual(capturedRequests[0].headers['x-api-key'], 'header_only_secret', 'pushLiveSync sends X-API-Key header');
+      assertOrThrow(Boolean(capturedRequests[0].body.menu_catalog), 'First push includes menu_catalog');
+
+      const push2 = await pushLiveSync();
+      assertEqual(push2.ok, true, 'Second pushLiveSync succeeds');
+      assertEqual(capturedRequests[1].body.menu_catalog, undefined, 'Second push omits unchanged menu_catalog');
+      assertEqual(capturedRequests[1].body.menu_hash, capturedRequests[0].body.menu_hash, 'Second push still sends menu_hash');
+
+      const pushForced = await pushLiveSync({ force: true });
+      assertEqual(pushForced.ok, true, 'Forced pushLiveSync succeeds');
+      assertOrThrow(Boolean(capturedRequests[2].body.menu_catalog), 'Forced push includes menu_catalog');
+
+      const p1 = await pollOnlineOrders(mockSyncUrl, 'header_only_secret');
+      assertEqual(p1, 0, 'First poll returns 0 orders');
+      assertEqual(capturedRequests[3].url.includes('key='), false, 'pollOnlineOrders does not leak API key in URL query string');
+      assertEqual(capturedRequests[3].headers['x-api-key'], 'header_only_secret', 'pollOnlineOrders sends X-API-Key header');
+
+      const p2 = await pollOnlineOrders(mockSyncUrl, 'header_only_secret');
+      assertEqual(p2, 0, 'Second poll handles 304 Not Modified cleanly');
+      assertEqual(capturedRequests[4].headers['if-none-match'], '"orders-v1"', 'Second poll sends If-None-Match ETag header');
+    } finally {
+      mockSyncServer.close();
+    }
 
     // 5. Test Live Sync API: GET /api/live-sync/config
     const resGet = await api(baseUrl, '/api/live-sync/config', {

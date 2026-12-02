@@ -24,6 +24,8 @@ import { useCartStore } from '@/store/useCartStore';
 import { siteConfig } from '@/config/site';
 import { useLiveMenu } from '@/lib/useLiveMenu';
 import DishPlaceholder from '@/components/ui/DishPlaceholder';
+import RecommendationsRow from './RecommendationsRow';
+import { validateCustomerPhone } from '@/lib/phoneValidation';
 
 function loadRazorpayScript(): Promise<boolean> {
   return new Promise((resolve) => {
@@ -95,7 +97,7 @@ export default function CartDrawer() {
   const [customerName, setCustomerName] = useState('');
   const [customerPhone, setCustomerPhone] = useState('');
   const [deliveryAddress, setDeliveryAddress] = useState('');
-  const [paymentMethod, setPaymentMethod] = useState<'online' | 'cash'>('online');
+  const [paymentMethod, setPaymentMethod] = useState<'online'>('online');
   const [isSubmitted, setIsSubmitted] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [confirmedOrderId, setConfirmedOrderId] = useState('');
@@ -168,21 +170,38 @@ export default function CartDrawer() {
       let submittedData: any = null;
       let lastError = 'Failed to place order. Please try again.';
 
-      for (const apiUrl of candidateUrls) {
+      try {
+        const submitUrl = `${defaultApiUrl}?action=submit_order`;
+        const res = await fetch(submitUrl, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify(orderPayload),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data?.ok) {
+          submittedData = data;
+        } else if (data?.error) {
+          lastError = data.error;
+        }
+      } catch (e: any) {
+        lastError = e?.message || lastError;
+      }
+
+      // If primary failed, try fallback
+      if (!submittedData) {
         try {
-          const submitUrl = apiUrl.includes('?') ? `${apiUrl}&action=submit_order` : `${apiUrl}?action=submit_order`;
-          const res = await fetch(submitUrl, {
+          const fbUrl = '/sharedhost-mobile/api.php?action=submit_order';
+          const res = await fetch(fbUrl, {
             method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Accept: 'application/json',
-            },
+            headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
             body: JSON.stringify(orderPayload),
           });
           const data = await res.json().catch(() => ({}));
           if (res.ok && data?.ok) {
             submittedData = data;
-            break;
           } else if (data?.error) {
             lastError = data.error;
           }
@@ -230,7 +249,7 @@ export default function CartDrawer() {
     if (confirmedBillNumber) return;
 
     let attempts = 0;
-    const maxAttempts = 15;
+    const maxAttempts = 10;
     const interval = setInterval(async () => {
       attempts += 1;
       if (attempts > maxAttempts) {
@@ -238,27 +257,22 @@ export default function CartDrawer() {
         return;
       }
       try {
-        for (const apiUrl of candidateUrls) {
-          const statusUrl = apiUrl.includes('?') 
-            ? `${apiUrl}&action=order_status&order_id=${encodeURIComponent(confirmedOrderId)}` 
-            : `${apiUrl}?action=order_status&order_id=${encodeURIComponent(confirmedOrderId)}`;
-          const res = await fetch(statusUrl);
-          if (res.ok) {
-            const data = await res.json().catch(() => ({}));
-            if (data?.order_number && typeof data.order_number === 'string' && data.order_number !== confirmedOrderId) {
-              setConfirmedOrderId(data.order_number);
-            }
-            if (data?.bill_number && typeof data.bill_number === 'string') {
-              setConfirmedBillNumber(data.bill_number);
-              clearInterval(interval);
-              break;
-            }
+        const statusUrl = `/dashboard/api.php?action=order_status&order_id=${encodeURIComponent(confirmedOrderId)}`;
+        const res = await fetch(statusUrl);
+        if (res.ok) {
+          const data = await res.json().catch(() => ({}));
+          if (data?.order_number && typeof data.order_number === 'string' && data.order_number !== confirmedOrderId) {
+            setConfirmedOrderId(data.order_number);
+          }
+          if (data?.bill_number && typeof data.bill_number === 'string') {
+            setConfirmedBillNumber(data.bill_number);
+            clearInterval(interval);
           }
         }
       } catch {
         // ignore polling error
       }
-    }, 2000);
+    }, 4000);
 
     return () => clearInterval(interval);
   }, [isSubmitted, confirmedOrderId, confirmedBillNumber]);
@@ -276,8 +290,10 @@ export default function CartDrawer() {
       setErrorMsg('Please enter your name.');
       return;
     }
-    if (!customerPhone.trim() || customerPhone.trim().replace(/\D/g, '').length < 10) {
-      setErrorMsg('Please enter a valid 10-digit mobile number.');
+
+    const phoneValidation = validateCustomerPhone(customerPhone);
+    if (!phoneValidation.isValid) {
+      setErrorMsg(phoneValidation.error || 'Please enter a valid 10-digit mobile number.');
       return;
     }
     // Check if any cart item is out of stock
@@ -287,81 +303,71 @@ export default function CartDrawer() {
       return;
     }
 
-    if (paymentMethod === 'online') {
-      setIsSubmitting(true);
-      const isLoaded = await loadRazorpayScript();
-      if (!isLoaded || typeof (window as any).Razorpay === 'undefined') {
-        setIsSubmitting(false);
-        setErrorMsg('Razorpay payment gateway could not be loaded. Please check your internet or choose "Pay Later"');
-        return;
-      }
+    setIsSubmitting(true);
+    const isLoaded = await loadRazorpayScript();
+    if (!isLoaded || typeof (window as any).Razorpay === 'undefined') {
+      setIsSubmitting(false);
+      setErrorMsg('Razorpay payment gateway could not be loaded. Please check your internet connection.');
+      return;
+    }
 
-      let razorpayKey = siteConfig.razorpayKeyId || 'rzp_test_5StarNelamangala';
-      for (const apiUrl of candidateUrls) {
-        try {
-          const configUrl = apiUrl.includes('?') ? `${apiUrl}&action=payment_config` : `${apiUrl}?action=payment_config`;
-          const cfgRes = await fetch(configUrl, { cache: 'no-store' });
-          if (cfgRes.ok) {
-            const cfg = await cfgRes.json();
-            if (cfg?.razorpay_key_id && typeof cfg.razorpay_key_id === 'string' && cfg.razorpay_key_id.trim() !== '') {
-              razorpayKey = cfg.razorpay_key_id.trim();
-              break;
-            }
-          }
-        } catch {
-          // fallback
+    let razorpayKey = siteConfig.razorpayKeyId || 'rzp_test_5StarNelamangala';
+    try {
+      const configUrl = `${defaultApiUrl}?action=payment_config`;
+      const cfgRes = await fetch(configUrl, { cache: 'no-store' });
+      if (cfgRes.ok) {
+        const cfg = await cfgRes.json();
+        if (cfg?.razorpay_key_id && typeof cfg.razorpay_key_id === 'string' && cfg.razorpay_key_id.trim() !== '') {
+          razorpayKey = cfg.razorpay_key_id.trim();
         }
       }
-      try {
-        const options = {
-          key: razorpayKey,
-          amount: Math.round(total * 100), // in paise
-          currency: 'INR',
-          name: siteConfig.name,
-          description: `${items.length} item(s) • ${orderType.toUpperCase()}`,
-          image: '/images/logo/five-star-emblem.png',
-          prefill: {
-            name: customerName.trim(),
-            contact: customerPhone.trim(),
+    } catch {
+      // fallback
+    }
+    try {
+      const options = {
+        key: razorpayKey,
+        amount: Math.round(total * 100), // in paise
+        currency: 'INR',
+        name: siteConfig.name,
+        description: `${items.length} item(s) • ${orderType.toUpperCase()}`,
+        image: '/images/logo/five-star-emblem.png',
+        prefill: {
+          name: customerName.trim(),
+          contact: phoneValidation.cleanDigits,
+        },
+        notes: {
+          order_type: orderType,
+          instructions: specialInstructions.trim(),
+        },
+        theme: {
+          color: '#d93829', // Five Star brand red
+        },
+        handler: async function (response: any) {
+          await submitOrderToBackend({
+            payment_status: 'paid',
+            payment_method: 'online',
+            payment_id: response.razorpay_payment_id || `PAY-${Date.now().toString().slice(-6)}`,
+            razorpay_order_id: response.razorpay_order_id || '',
+            razorpay_signature: response.razorpay_signature || '',
+          });
+        },
+        modal: {
+          ondismiss: function () {
+            setIsSubmitting(false);
           },
-          notes: {
-            order_type: orderType,
-            instructions: specialInstructions.trim(),
-          },
-          theme: {
-            color: '#d93829', // Five Star brand red
-          },
-          handler: async function (response: any) {
-            await submitOrderToBackend({
-              payment_status: 'paid',
-              payment_method: 'online',
-              payment_id: response.razorpay_payment_id || `PAY-${Date.now().toString().slice(-6)}`,
-              razorpay_order_id: response.razorpay_order_id || '',
-              razorpay_signature: response.razorpay_signature || '',
-            });
-          },
-          modal: {
-            ondismiss: function () {
-              setIsSubmitting(false);
-            },
-          },
-        };
+        },
+      };
 
-        const rzp = new (window as any).Razorpay(options);
-        rzp.on('payment.failed', function (resp: any) {
-          setIsSubmitting(false);
-          setErrorMsg(resp?.error?.description || 'Payment was cancelled or failed. You can retry or choose Pay at Counter.');
-        });
-        rzp.open();
-      } catch (rzpErr: any) {
+      const rzp = new (window as any).Razorpay(options);
+      rzp.on('payment.failed', function (resp: any) {
         setIsSubmitting(false);
-        setErrorMsg(rzpErr?.message || 'Error opening Razorpay payment window.');
-      }
-    } else {
-      await submitOrderToBackend({
-        payment_status: 'unpaid',
-        payment_method: 'cash',
+        setErrorMsg(resp?.error?.description || 'Payment was cancelled or failed. Please retry payment.');
       });
+      rzp.open();
+    } catch (rzpErr: any) {
+      setIsSubmitting(false);
+      setErrorMsg(rzpErr?.message || 'Error opening Razorpay payment window.');
     }
   };
 
@@ -534,7 +540,7 @@ export default function CartDrawer() {
             ) : (
               /* Populated Cart & Checkout Form */
               <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
-                {/* Order Type Toggle (Takeaway / Dine-In) */}
+                {/* Order Type Toggle (Dine-In default / Takeaway) */}
                 <div>
                   <label className="block text-xs font-mono font-semibold uppercase tracking-wider text-[var(--ks-text-muted)] mb-1.5">
                     Order Fulfillment
@@ -542,27 +548,25 @@ export default function CartDrawer() {
                   <div className="grid grid-cols-2 gap-1.5 p-1 bg-[var(--ks-graphite)] rounded-[4px] border border-[var(--ks-gold-hairline)]">
                     <button
                       type="button"
-                      onClick={() => setOrderType('takeaway')}
-                      className={`flex items-center justify-center gap-1.5 py-2 px-2 rounded-[2px] text-xs font-mono transition-colors ${
-                        orderType === 'takeaway'
-                          ? 'bg-[var(--ks-kinpaku)] text-[var(--ks-dark-ink)] font-semibold'
-                          : 'text-[var(--ks-text-muted)] hover:text-[var(--ks-champagne)]'
-                      }`}
-                    >
-                      <Store className="w-3.5 h-3.5" />
-                      <span>Takeaway / Pickup</span>
-                    </button>
-                    <button
-                      type="button"
                       onClick={() => setOrderType('dine-in')}
-                      className={`flex items-center justify-center gap-1.5 py-2 px-2 rounded-[2px] text-xs font-mono transition-colors ${
-                        orderType === 'dine-in'
-                          ? 'bg-[var(--ks-kinpaku)] text-[var(--ks-dark-ink)] font-semibold'
-                          : 'text-[var(--ks-text-muted)] hover:text-[var(--ks-champagne)]'
-                      }`}
+                      className={`flex items-center justify-center gap-1.5 py-2 px-2 rounded-[2px] text-xs font-mono transition-colors ${orderType === 'dine-in'
+                        ? 'bg-[var(--ks-kinpaku)] text-[var(--ks-dark-ink)] font-semibold'
+                        : 'text-[var(--ks-text-muted)] hover:text-[var(--ks-champagne)]'
+                        }`}
                     >
                       <UtensilsCrossed className="w-3.5 h-3.5" />
                       <span>Dine-In</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setOrderType('takeaway')}
+                      className={`flex items-center justify-center gap-1.5 py-2 px-2 rounded-[2px] text-xs font-mono transition-colors ${orderType === 'takeaway'
+                        ? 'bg-[var(--ks-kinpaku)] text-[var(--ks-dark-ink)] font-semibold'
+                        : 'text-[var(--ks-text-muted)] hover:text-[var(--ks-champagne)]'
+                        }`}
+                    >
+                      <Store className="w-3.5 h-3.5" />
+                      <span>Takeaway / Pickup</span>
                     </button>
                   </div>
                 </div>
@@ -621,6 +625,9 @@ export default function CartDrawer() {
                   </div>
                 </div>
 
+                {/* POS Style Add-ons & Menu Pairings */}
+                <RecommendationsRow />
+
                 {/* Special Instructions */}
                 <div>
                   <label className="block text-xs font-mono font-semibold uppercase text-[var(--ks-text-muted)] mb-1">
@@ -636,93 +643,87 @@ export default function CartDrawer() {
                 </div>
 
                 {/* Customer Checkout Form */}
-                <form id="checkout-form" onSubmit={handlePlaceOrder} className="space-y-2.5 pt-2 border-t border-[var(--ks-gold-hairline)]">
+                <form id="checkout-form" onSubmit={handlePlaceOrder} className="space-y-3 pt-2.5 border-t border-[var(--ks-gold-hairline)]">
                   <h4 className="text-xs font-mono font-semibold uppercase tracking-wider text-[var(--ks-champagne)]">
                     Guest & Contact Details
                   </h4>
 
                   {errorMsg && (
-                    <div className="p-2 rounded-[2px] bg-[oklch(58%_0.15_35_/_0.15)] border border-[oklch(58%_0.15_35_/_0.4)] text-[var(--ks-vermilion)] text-xs font-mono">
-                      {errorMsg}
+                    <div className="p-2.5 rounded-[4px] bg-[oklch(58%_0.15_35_/_0.15)] border border-[oklch(58%_0.15_35_/_0.4)] text-[var(--ks-vermilion)] text-xs font-mono flex items-start gap-2">
+                      <span className="font-bold text-sm leading-none">•</span>
+                      <span>{errorMsg}</span>
                     </div>
                   )}
 
-                  <div className="grid grid-cols-2 gap-2">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                     <div>
-                      <label className="block text-xs font-mono text-[var(--ks-text-muted)] mb-1">Name *</label>
+                      <label className="block text-xs font-mono text-[var(--ks-text-muted)] mb-1">
+                        Full Name <span className="text-[var(--ks-kinpaku)]">*</span>
+                      </label>
                       <input
                         type="text"
                         required
                         value={customerName}
                         onChange={(e) => setCustomerName(e.target.value)}
-                        placeholder="John Doe"
-                        className="w-full px-2.5 py-1.5 text-xs rounded-[2px] bg-[var(--ks-lacquer-deep)] border border-[var(--ks-gold-hairline)] text-[var(--ks-champagne)] placeholder-[var(--ks-text-muted)] focus:border-[var(--ks-kinpaku)] focus:outline-none"
+                        placeholder="e.g. Rahul Sharma"
+                        className="w-full px-3 py-2 text-xs sm:text-sm rounded-[4px] bg-[var(--ks-lacquer-deep)] border border-[var(--ks-gold-hairline)] text-[var(--ks-champagne)] placeholder-[var(--ks-text-muted)] focus:border-[var(--ks-kinpaku)] focus:outline-none"
                       />
                     </div>
                     <div>
-                      <label className="block text-xs font-mono text-[var(--ks-text-muted)] mb-1">WhatsApp Mobile *</label>
-                      <input
-                        type="tel"
-                        required
-                        value={customerPhone}
-                        onChange={(e) => setCustomerPhone(e.target.value)}
-                        placeholder="10-digit number"
-                        className="w-full px-2.5 py-1.5 text-xs rounded-[2px] bg-[var(--ks-lacquer-deep)] border border-[var(--ks-gold-hairline)] text-[var(--ks-champagne)] placeholder-[var(--ks-text-muted)] focus:border-[var(--ks-kinpaku)] focus:outline-none font-mono"
-                      />
+                      <label className="block text-xs font-mono text-[var(--ks-text-muted)] mb-1">
+                        WhatsApp Mobile <span className="text-[var(--ks-kinpaku)]">*</span>
+                      </label>
+                      <div className="relative">
+                        <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-xs text-[var(--ks-text-muted)] font-mono pointer-events-none select-none">
+                          +91
+                        </span>
+                        <input
+                          type="tel"
+                          required
+                          maxLength={10}
+                          inputMode="numeric"
+                          value={customerPhone}
+                          onChange={(e) => {
+                            const val = e.target.value.replace(/\D/g, '').slice(0, 10);
+                            setCustomerPhone(val);
+                          }}
+                          placeholder="9845012345"
+                          className="w-full pl-10 pr-3 py-2 text-xs sm:text-sm rounded-[4px] bg-[var(--ks-lacquer-deep)] border border-[var(--ks-gold-hairline)] text-[var(--ks-champagne)] placeholder-[var(--ks-text-muted)] focus:border-[var(--ks-kinpaku)] focus:outline-none font-mono"
+                        />
+                      </div>
+                      <p className="text-[10px] text-[var(--ks-text-muted)] mt-1 font-mono">
+                        Valid 10-digit mobile number for KOT updates & WhatsApp bill.
+                      </p>
                     </div>
                   </div>
 
-                  {/* Payment Method Selector */}
-                  <div className="pt-2 border-t border-[var(--ks-gold-hairline)] space-y-1.5">
+                  {/* Payment Method - Online Only */}
+                  <div className="pt-2.5 border-t border-[var(--ks-gold-hairline)] space-y-1.5">
                     <label className="block text-xs font-mono font-semibold uppercase tracking-wider text-[var(--ks-champagne)]">
-                      Payment Method
+                      Payment Mode
                     </label>
-                    <div className="grid grid-cols-2 gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setPaymentMethod('online')}
-                        className={`p-2.5 rounded-[4px] border text-left flex flex-col justify-between transition-all ${
-                          paymentMethod === 'online'
-                            ? 'bg-[var(--ks-lacquer-deep)] border-[var(--ks-kinpaku)] ring-1 ring-[var(--ks-kinpaku)]/30'
-                            : 'bg-[var(--ks-raised-lacquer)] border-[var(--ks-gold-hairline)] opacity-75 hover:opacity-100'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between mb-1.5">
-                          <div className="flex items-center gap-1.5">
-                            <Zap className={`w-3.5 h-3.5 ${paymentMethod === 'online' ? 'text-[var(--ks-kinpaku)]' : 'text-[var(--ks-text-muted)]'}`} />
-                            <span className="text-xs font-bold text-[var(--ks-champagne)]">Pay Online</span>
-                          </div>
-                          <span className="text-[10px] px-1 py-0.5 rounded bg-[oklch(70%_0.12_188_/_0.2)] text-[var(--ks-patina)] font-mono font-bold">
-                            +2% Fee
-                          </span>
+                    <div className="p-3 rounded-[6px] border border-[var(--ks-kinpaku)] bg-[var(--ks-lacquer-deep)] ring-1 ring-[var(--ks-kinpaku)]/20 flex items-center justify-between">
+                      <div className="flex items-center gap-2.5">
+                        <div className="w-8 h-8 rounded-full bg-[var(--ks-graphite)] border border-[var(--ks-kinpaku)]/40 flex items-center justify-center text-[var(--ks-kinpaku)]">
+                          <Zap className="w-4 h-4" />
                         </div>
-                        <p className="text-[10px] text-[var(--ks-text-muted)] leading-tight">
-                          UPI, Cards, NetBanking (Razorpay)
-                        </p>
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => setPaymentMethod('cash')}
-                        className={`p-2.5 rounded-[4px] border text-left flex flex-col justify-between transition-all ${
-                          paymentMethod === 'cash'
-                            ? 'bg-[var(--ks-lacquer-deep)] border-[var(--ks-kinpaku)] ring-1 ring-[var(--ks-kinpaku)]/30'
-                            : 'bg-[var(--ks-raised-lacquer)] border-[var(--ks-gold-hairline)] opacity-75 hover:opacity-100'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between mb-1.5">
-                          <div className="flex items-center gap-1.5">
-                            <Banknote className={`w-3.5 h-3.5 ${paymentMethod === 'cash' ? 'text-[var(--ks-kinpaku)]' : 'text-[var(--ks-text-muted)]'}`} />
-                            <span className="text-xs font-bold text-[var(--ks-champagne)]">Pay at Counter</span>
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <span className="text-xs font-bold text-[var(--ks-champagne)]">Pay Online (Razorpay)</span>
+                            <span className="text-[9px] px-1.5 py-0.2 rounded bg-[oklch(70%_0.12_188_/_0.2)] text-[var(--ks-patina)] font-mono font-bold">
+                              Instant KOT
+                            </span>
                           </div>
-                          <span className="text-[10px] px-1 py-0.5 rounded bg-[var(--ks-graphite)] text-[var(--ks-text-muted)] font-mono">
-                            ₹0 Fee
-                          </span>
+                          <p className="text-[10px] text-[var(--ks-text-muted)] mt-0.5">
+                            UPI (GPay / PhonePe / Paytm), Debit/Credit Cards & NetBanking
+                          </p>
                         </div>
-                        <p className="text-[10px] text-[var(--ks-text-muted)] leading-tight">
-                          Cash or UPI at counter / dining in
-                        </p>
-                      </button>
+                      </div>
+                      <div className="text-right shrink-0">
+                        <span className="text-[10px] text-[var(--ks-kinpaku)] font-mono block font-semibold">
+                          +2% Gateway Fee
+                        </span>
+                      </div>
                     </div>
                   </div>
                 </form>
@@ -779,30 +780,23 @@ export default function CartDrawer() {
                       type="submit"
                       form="checkout-form"
                       disabled={isSubmitting}
-                      className="w-full ks-btn-primary py-3 px-4 rounded-[2px] text-xs font-semibold tracking-wider uppercase flex items-center justify-center gap-2 disabled:opacity-50"
+                      className="w-full ks-btn-primary py-3 px-4 rounded-[4px] text-xs font-semibold tracking-wider uppercase flex items-center justify-center gap-2 disabled:opacity-50 shadow-md"
                     >
                       {isSubmitting ? (
                         <>
                           <span className="w-3.5 h-3.5 border-2 border-current border-t-transparent rounded-full animate-spin" />
-                          <span>{paymentMethod === 'online' ? 'Opening Razorpay Gateway...' : 'Sending Order to POS...'}</span>
+                          <span>Opening Razorpay Gateway...</span>
                         </>
-                      ) : paymentMethod === 'online' ? (
+                      ) : (
                         <>
                           <ShieldCheck className="w-4 h-4 text-[var(--ks-dark-ink)]" />
                           <span>Pay ₹{total} via Razorpay</span>
                           <ArrowRight className="w-3.5 h-3.5" />
                         </>
-                      ) : (
-                        <>
-                          <span>{orderType === 'dine-in' ? 'Confirm Dine-In Order (Pay at Counter)' : 'Confirm Takeaway Order (Pay at Counter)'}</span>
-                          <ArrowRight className="w-3.5 h-3.5" />
-                        </>
                       )}
                     </button>
                     <p className="text-xs text-center text-[var(--ks-text-muted)] mt-1.5 font-mono">
-                      {paymentMethod === 'online'
-                        ? '🔒 256-bit Encrypted Razorpay Gateway • Auto KOT & Instant Bill'
-                        : '⚡ Auto KOT generated in kitchen POS & WhatsApp receipt link sent'}
+                      🔒 256-bit Encrypted Razorpay Gateway • Auto KOT & Instant Bill
                     </p>
                   </>
                 )}

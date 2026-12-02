@@ -34,7 +34,7 @@ export const useCartStore = create<CartState>()(
     (set, get) => ({
       items: [],
       isOpen: false,
-      orderType: 'takeaway',
+      orderType: 'dine-in',
       tableNumber: '',
       specialInstructions: '',
 
