@@ -61,8 +61,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
     return () => { ipcRenderer.removeListener('update-status', handler); };
   },
 
-  onOnlineOrderReceived: (callback: (data: { id: number; orderNumber: string }) => void) => {
-    const handler = (_event: unknown, data: { id: number; orderNumber: string }) => callback(data);
+  onOnlineOrderReceived: (callback: (data: { id: number; orderNumber: string; kotPrinted?: boolean; kotSkipped?: boolean; kotError?: string }) => void) => {
+    const handler = (_event: unknown, data: { id: number; orderNumber: string; kotPrinted?: boolean; kotSkipped?: boolean; kotError?: string }) => callback(data);
     ipcRenderer.on('online-order-received', handler);
     return () => { ipcRenderer.removeListener('online-order-received', handler); };
   },

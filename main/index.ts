@@ -648,10 +648,16 @@ function createWindow(): void {
   );
   mainWindow = createdWindow;
 
-  addOrderIngestedListener(({ id, orderNumber }) => {
+  addOrderIngestedListener(({ id, orderNumber, kotPrinted, kotSkipped, kotError }) => {
     try {
       if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('online-order-received', { id, orderNumber });
+        mainWindow.webContents.send('online-order-received', {
+          id,
+          orderNumber,
+          kotPrinted,
+          kotSkipped,
+          ...(kotError ? { kotError } : {}),
+        });
       }
     } catch {
       // ignore

@@ -847,7 +847,7 @@ function resolveTenantReceiptLanguages(db: ReturnType<typeof getDatabase>): { pr
 }
 
 /** Resolves kitchen ticket label language from tenant policy. */
-function resolveTenantKotLanguage(db: ReturnType<typeof getDatabase>): string {
+export function resolveTenantKotLanguage(db: ReturnType<typeof getDatabase>): string {
   const policy = parseStoredLanguagePolicy(
     KOT_LANGUAGE_POLICY_KEY,
     tenantSettingValue(db, KOT_LANGUAGE_POLICY_KEY),

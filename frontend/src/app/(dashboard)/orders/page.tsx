@@ -29,6 +29,7 @@ import { useTranslations, useLocale, type AppConfig } from 'use-intl';
 import { Ltr } from '@/components/layout/Ltr';
 import { useFormatDate } from '@/hooks/useFormatDate';
 import { useWhatsAppReady } from '@/hooks/useWhatsAppReady';
+import { handleOnlineOrderNotification } from '@/lib/online-order-kot';
 import {
   defaultDiscountTypeForMode,
   isDiscountTypeAllowed,
@@ -367,7 +368,7 @@ export default function OrdersPage() {
 
     const cleanupOnlineOrders = window.electronAPI?.onOnlineOrderReceived?.((data) => {
       fetchOrders();
-      toast.success(`Online Order #${data.orderNumber} arrived!`, { duration: 6000 });
+      void handleOnlineOrderNotification(data);
     });
 
     return () => {

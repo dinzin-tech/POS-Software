@@ -1262,27 +1262,65 @@ export function resolvePrinterContext(
   return { profile, columns, capabilities };
 }
 
-async function dispatchPrint(printer: any, data: Buffer, signal?: AbortSignal): Promise<DispatchResult> {
-  switch (printer.connection_type) {
-    case 'network':
-      return await printViaNetwork(printer.ip_address, printer.port || 9100, data, signal);
-    case 'usb':
-      if (isMasBuild) {
-        if (process.platform === 'darwin') {
-          return await printViaLocalIpp(data, printer.name, signal);
-        }
-        const detail = 'USB printers are not supported in the App Store build. Use a network printer.';
-        console.log(`[Printer] ${detail}`);
-        return { ok: false, detail };
-      }
-      return await printViaUSB(data, printer.name, signal);
-    case 'webusb':
-      console.log('[Printer] WebUSB printer — not supported in Electron');
-      return { ok: false, detail: 'WebUSB printers are handled in the browser, not by the desktop app' };
-    default:
-      console.log(`[Printer] Unsupported connection type: ${printer.connection_type}`);
-      return { ok: false, detail: `Unsupported connection type: ${printer.connection_type}` };
+const printerDispatchQueues = new Map<string, Promise<unknown>>();
+
+function printerQueueKey(printer: any): string {
+  if (printer?.id !== undefined && printer?.id !== null && String(printer.id).trim() !== '') {
+    return `id:${String(printer.id)}`;
   }
+  if (printer?.connection_type === 'network' && printer?.ip_address) {
+    return `net:${String(printer.ip_address).trim()}:${Number(printer?.port || 9100)}`;
+  }
+  if (printer?.name) {
+    return `name:${String(printer.connection_type || 'usb')}:${String(printer.name).trim()}`;
+  }
+  return `default:${String(printer?.connection_type || 'unknown')}`;
+}
+
+const PRINTER_INTER_JOB_DELAY_MS = 80;
+
+function enqueuePrinterJob<T>(printer: any, job: () => Promise<T>): Promise<T> {
+  const key = printerQueueKey(printer);
+  const prev = printerDispatchQueues.get(key) ?? Promise.resolve();
+  const jobPromise = prev.catch(() => undefined).then(job);
+  const queueTail = jobPromise
+    .catch(() => undefined)
+    .then(() => new Promise<void>((resolve) => setTimeout(resolve, PRINTER_INTER_JOB_DELAY_MS)))
+    .finally(() => {
+      if (printerDispatchQueues.get(key) === queueTail) {
+        printerDispatchQueues.delete(key);
+      }
+    });
+  printerDispatchQueues.set(key, queueTail);
+  return jobPromise;
+}
+
+async function dispatchPrint(printer: any, data: Buffer, signal?: AbortSignal): Promise<DispatchResult> {
+  return enqueuePrinterJob(printer, async () => {
+    if (signal?.aborted) {
+      return { ok: false, detail: 'Print cancelled during shutdown' };
+    }
+    switch (printer.connection_type) {
+      case 'network':
+        return await printViaNetwork(printer.ip_address, printer.port || 9100, data, signal);
+      case 'usb':
+        if (isMasBuild) {
+          if (process.platform === 'darwin') {
+            return await printViaLocalIpp(data, printer.name, signal);
+          }
+          const detail = 'USB printers are not supported in the App Store build. Use a network printer.';
+          console.log(`[Printer] ${detail}`);
+          return { ok: false, detail };
+        }
+        return await printViaUSB(data, printer.name, signal);
+      case 'webusb':
+        console.log('[Printer] WebUSB printer — not supported in Electron');
+        return { ok: false, detail: 'WebUSB printers are handled in the browser, not by the desktop app' };
+      default:
+        console.log(`[Printer] Unsupported connection type: ${printer.connection_type}`);
+        return { ok: false, detail: `Unsupported connection type: ${printer.connection_type}` };
+    }
+  });
 }
 
 function getPrinterConfig(): any {
@@ -2689,7 +2727,7 @@ async function printViaCups(data: Buffer, printerName?: string, signal?: AbortSi
     return { ok: false, detail: problem };
   }
 
-  const tmpFile = path.join(os.tmpdir(), `flo_print_${process.pid}_${Date.now()}.bin`);
+  const tmpFile = path.join(os.tmpdir(), `flo_print_${process.pid}_${randomUUID()}.bin`);
 
   try {
     fs.writeFileSync(tmpFile, data);
@@ -2958,7 +2996,7 @@ async function printViaUSBWindows(data: Buffer, printerName?: string, signal?: A
   }
 
   // %TEMP%, not C:\Windows\Temp — the latter is not writable by a standard user.
-  const tmpFile = path.join(os.tmpdir(), `flo_print_${process.pid}_${Date.now()}.bin`);
+  const tmpFile = path.join(os.tmpdir(), `flo_print_${process.pid}_${randomUUID()}.bin`);
 
   try {
     fs.writeFileSync(tmpFile, data);

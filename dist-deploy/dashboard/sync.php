@@ -186,6 +186,7 @@ if ($action === 'get_orders') {
     $latestMtime = 0;
     $fingerprintParts = [];
     foreach ($candidateFiles as $filePath) {
+        clearstatcache(true, $filePath);
         if (file_exists($filePath)) {
             $mtime = (int)@filemtime($filePath);
             $size = (int)@filesize($filePath);
@@ -210,6 +211,7 @@ if ($action === 'get_orders') {
     $orders = [];
     $seen = [];
     foreach ($candidateFiles as $filePath) {
+        clearstatcache(true, $filePath);
         if (file_exists($filePath)) {
             $raw = '';
             $fp = @fopen($filePath, 'r');
@@ -258,6 +260,7 @@ if ($action === 'ack_orders') {
 
     $ackMap = array_flip($ackIds);
     $acknowledged = [];
+    $remainingIds = [];
 
     $candidateFiles = [];
     foreach ($candidateDirs as $cDir) {
@@ -282,6 +285,7 @@ if ($action === 'ack_orders') {
                         $acknowledged[] = $ord;
                     } else {
                         $pending[] = $ord;
+                        if ($id !== '') $remainingIds[$id] = true;
                     }
                 }
             }
@@ -324,7 +328,7 @@ if ($action === 'ack_orders') {
         'ok' => true,
         'message' => 'Orders acknowledged successfully',
         'acknowledged_count' => count($acknowledged),
-        'remaining_pending' => count($pending),
+        'remaining_pending' => count($remainingIds),
     ]);
     exit;
 }
@@ -469,22 +473,33 @@ if (!empty($data['recent_bills']) && is_array($data['recent_bills'])) {
 }
 if ($posMaxSeq > 0) {
     $today = date('Y-m-d');
-    foreach ($candidateDirs as $cDir) {
-        if (!is_dir($cDir)) continue;
-        $seqFile = $cDir . '/order_sequence.json';
-        $currLast = 0;
-        if (file_exists($seqFile)) {
-            $sRaw = @file_get_contents($seqFile);
-            $sData = json_decode($sRaw ?: '[]', true);
-            $currLast = (($sData['date'] ?? '') === $today) ? (int)($sData['last_seq'] ?? 0) : 0;
+    $seqLockFp = @fopen($dataDir . '/order_sequence.lock', 'c+');
+    if ($seqLockFp) {
+        @flock($seqLockFp, LOCK_EX);
+    }
+    try {
+        foreach ($candidateDirs as $cDir) {
+            if (!is_dir($cDir)) continue;
+            $seqFile = $cDir . '/order_sequence.json';
+            $currLast = 0;
+            if (file_exists($seqFile)) {
+                $sRaw = @file_get_contents($seqFile);
+                $sData = json_decode($sRaw ?: '[]', true);
+                $currLast = (($sData['date'] ?? '') === $today) ? (int)($sData['last_seq'] ?? 0) : 0;
+            }
+            $newLast = max($currLast, $posMaxSeq);
+            @file_put_contents($seqFile, json_encode([
+                'date' => $today,
+                'last_seq' => $newLast,
+                'prefix' => 'TOK',
+                'updated_at' => date('c'),
+            ], JSON_PRETTY_PRINT), LOCK_EX);
         }
-        $newLast = max($currLast, $posMaxSeq);
-        @file_put_contents($seqFile, json_encode([
-            'date' => $today,
-            'last_seq' => $newLast,
-            'prefix' => 'TOK',
-            'updated_at' => date('c'),
-        ], JSON_PRETTY_PRINT), LOCK_EX);
+    } finally {
+        if ($seqLockFp) {
+            @flock($seqLockFp, LOCK_UN);
+            @fclose($seqLockFp);
+        }
     }
 }
 

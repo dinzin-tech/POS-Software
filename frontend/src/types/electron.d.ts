@@ -79,7 +79,7 @@ export interface ElectronAPI {
   restartAndInstall: (pin?: string) => Promise<ElectronActionResult>;
 
   // Online orders
-  onOnlineOrderReceived?: (callback: (data: { id: number; orderNumber: string }) => void) => () => void;
+  onOnlineOrderReceived?: (callback: (data: { id: number; orderNumber: string; kotPrinted?: boolean; kotSkipped?: boolean; kotError?: string }) => void) => () => void;
 
   // Platform
   platform: string;

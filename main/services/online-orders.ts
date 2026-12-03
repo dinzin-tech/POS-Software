@@ -4,12 +4,17 @@ import {
   generateOrderNumber,
   generateBillNumber,
   dateStampInTimezone,
+  dayBoundsInTimezone,
+  localDateInTimezone,
+  tenantBusinessDayStartTime,
   now,
   withTxn,
   isKotPrintingEnabled,
 } from '../db';
-import { printKOTDetailed } from '../printers/thermal';
-import { routeItemsToStations, getEffectiveOrderItems } from '../routes/printers';
+import { resolveRegionalSnapshot } from '../countries';
+import { printKOTDetailed, type PrintResult } from '../printers/thermal';
+import { routeItemsToStations, getEffectiveOrderItems, resolveTenantKotLanguage } from '../routes/printers';
+import { isKotItemPending } from '../../shared/print';
 import { notifyOrderUpdated } from './kds';
 import * as whatsapp from './whatsapp';
 import * as whatypie from './whatypie';
@@ -54,7 +59,14 @@ export interface RawOnlineOrder {
   created_at?: string;
 }
 
-export type OrderIngestedListener = (event: { id: number; orderNumber: string; order: RawOnlineOrder }) => void;
+export type OrderIngestedListener = (event: {
+  id: number;
+  orderNumber: string;
+  order: RawOnlineOrder;
+  kotPrinted: boolean;
+  kotSkipped: boolean;
+  kotError?: string;
+}) => void;
 const orderIngestedListeners: OrderIngestedListener[] = [];
 export function addOrderIngestedListener(fn: OrderIngestedListener): () => void {
   orderIngestedListeners.push(fn);
@@ -238,27 +250,94 @@ export async function sendOrderWhatsAppMessage(params: {
   }
 }
 
+function currentBusinessDayStartUtc(): string {
+  let timezone = 'Asia/Kolkata';
+  try {
+    timezone = resolveRegionalSnapshot({
+      country: getSettingValue('country') ?? undefined,
+      currency: getSettingValue('currency') ?? undefined,
+      timezone: getSettingValue('timezone') ?? undefined,
+    }).timezone;
+  } catch {
+    // fallback to Asia/Kolkata
+  }
+  const startTime = tenantBusinessDayStartTime();
+  const today = localDateInTimezone(new Date(), timezone, startTime);
+  return dayBoundsInTimezone(today, timezone, startTime)[0];
+}
+
+const TRANSIENT_KOT_RETRY_DELAY_MS = 500;
+const NON_RETRYABLE_KOT_FAILURES = new Set(['not_configured', 'unsupported']);
+
+async function printStationKotWithRetry(
+  orderData: Record<string, unknown>,
+  items: any[],
+  stationName: string,
+  useUnicode: boolean,
+  printer: any,
+  arabicShapingOverride: boolean | undefined,
+  kotLanguage: string,
+): Promise<PrintResult> {
+  let res = await printKOTDetailed(
+    orderData,
+    items,
+    stationName,
+    useUnicode,
+    printer || undefined,
+    undefined,
+    arabicShapingOverride,
+    kotLanguage,
+  );
+  if (!res.ok && !NON_RETRYABLE_KOT_FAILURES.has(res.failureClass || '')) {
+    await new Promise((resolve) => setTimeout(resolve, TRANSIENT_KOT_RETRY_DELAY_MS));
+    res = await printKOTDetailed(
+      orderData,
+      items,
+      stationName,
+      useUnicode,
+      printer || undefined,
+      undefined,
+      arabicShapingOverride,
+      kotLanguage,
+    );
+  }
+  return res;
+}
+
 /** Ingest a single online order transactionally into SQLite, trigger auto KOT and WhatsApp bill */
-export async function ingestOnlineOrder(raw: RawOnlineOrder): Promise<{ ok: boolean; orderId?: number; orderNumber?: string; error?: string }> {
+export async function ingestOnlineOrder(raw: RawOnlineOrder): Promise<{
+  ok: boolean;
+  orderId?: number;
+  orderNumber?: string;
+  kotPrinted?: boolean;
+  kotSkipped?: boolean;
+  kotError?: string;
+  error?: string;
+}> {
   const db = getDatabase();
+  const businessDayStartUtc = currentBusinessDayStartUtc();
 
   // 1. Idempotency check: Don't process the same order twice
   // A unique external_order_id (e.g. WEB-261120-110509-0002) is matched directly.
   // If external_order_id is a short token (e.g. TOK-0002) or when checking special_instructions,
-  // restrict the check to today / last 24h to avoid collisions with historical orders that reused daily token numbers.
+  // restrict the check to the current business day to avoid collisions with historical orders.
   const isShortToken = (raw.order_id || '').startsWith('TOK-');
   const existingOrder = db.prepare(`
     SELECT id, order_number FROM orders
     WHERE (
       external_order_id = ?
-      ${isShortToken ? "AND created_at >= date('now', 'start of day', 'localtime')" : ''}
+      ${isShortToken ? 'AND created_at >= ?' : ''}
     )
     OR (
       special_instructions LIKE ?
-      AND created_at >= date('now', 'start of day', 'localtime')
+      AND created_at >= ?
     )
     LIMIT 1
-  `).get(raw.order_id, `%[Online: ${raw.order_id}]%`) as { id: number; order_number: string } | undefined;
+  `).get(
+    ...(isShortToken
+      ? [raw.order_id, businessDayStartUtc, `%[Online: ${raw.order_id}]%`, businessDayStartUtc]
+      : [raw.order_id, `%[Online: ${raw.order_id}]%`, businessDayStartUtc]),
+  ) as { id: number; order_number: string } | undefined;
 
   if (existingOrder) {
     console.log(`[OnlineOrders] Order ${raw.order_id} already ingested as ${existingOrder.order_number}`);
@@ -332,9 +411,9 @@ export async function ingestOnlineOrder(raw: RawOnlineOrder): Promise<{ ok: bool
         const existingWithNumberToday = db.prepare(`
           SELECT id FROM orders
           WHERE order_number = ?
-            AND created_at >= date('now', 'start of day', 'localtime')
+            AND created_at >= ?
           LIMIT 1
-        `).get(candidateNumber);
+        `).get(candidateNumber, businessDayStartUtc);
 
         if (!existingWithNumberToday) {
           orderNumber = candidateNumber;
@@ -510,22 +589,18 @@ export async function ingestOnlineOrder(raw: RawOnlineOrder): Promise<{ ok: bool
 
   console.log(`[OnlineOrders] Successfully created local order #${createdOrderNumber} (ID: ${createdOrderId}) from ${raw.order_id}`);
 
-  // Broadcast to connected KDS screens, active listeners, and trigger debounced cloud sync
+  // Broadcast to connected KDS screens
   try {
     notifyOrderUpdated();
   } catch (err: unknown) {
     console.warn('[OnlineOrders] Failed to broadcast KDS update:', (err as Error)?.message);
   }
 
-  for (const listener of orderIngestedListeners) {
-    try {
-      listener({ id: createdOrderId, orderNumber: createdOrderNumber, order: raw });
-    } catch (listenerErr: unknown) {
-      console.warn('[OnlineOrders] Listener callback error:', (listenerErr as Error)?.message);
-    }
-  }
+  // 7. Auto Print KOT sequentially per station (serialized by printer queue in thermal.ts)
+  let kotPrinted = false;
+  let kotSkipped = false;
+  let kotError: string | undefined;
 
-  // 7. Auto Print KOT
   try {
     if (isKotPrintingEnabled()) {
       const orderData = db.prepare('SELECT * FROM orders WHERE id = ?').get(createdOrderId) as Record<string, unknown> | undefined;
@@ -539,31 +614,76 @@ export async function ingestOnlineOrder(raw: RawOnlineOrder): Promise<{ ok: bool
           if (c?.name) orderData.customer = { name: c.name };
         }
 
-        const effectiveItems = getEffectiveOrderItems(db, String(createdOrderId));
+        const effectiveItems = getEffectiveOrderItems(db, String(createdOrderId))
+          .filter((item: any) => isKotItemPending(item?.status));
         let groups = routeItemsToStations(db, effectiveItems).filter((g) => g.items.length > 0);
         if (groups.length === 0 && effectiveItems.length > 0) {
           groups = [{ stationName: 'Kitchen', printer: null, items: effectiveItems }];
         }
 
-        for (const g of groups) {
-          void printKOTDetailed(orderData, g.items, g.stationName, false, g.printer || undefined)
-            .then((res) => {
+        if (groups.length === 0) {
+          kotSkipped = true;
+        } else {
+          const kotLanguage = resolveTenantKotLanguage(db);
+          const useUnicode = getSettingValue('printer_use_unicode') === 'true';
+          const arabicSetting = getSettingValue('printer_arabic_shaping');
+          const arabicShapingOverride = arabicSetting === 'true' ? true : (arabicSetting === 'false' ? false : undefined);
+
+          const stationErrors: string[] = [];
+          let anyPrinted = false;
+          for (const g of groups) {
+            try {
+              const res = await printStationKotWithRetry(
+                orderData,
+                g.items,
+                g.stationName,
+                useUnicode,
+                g.printer,
+                arabicShapingOverride,
+                kotLanguage,
+              );
               if (res.ok) {
+                anyPrinted = true;
                 console.log(`[OnlineOrders] KOT auto-printed successfully for station "${g.stationName}" (Order #${createdOrderNumber})`);
               } else {
-                console.warn(`[OnlineOrders] KOT auto-print not dispatched for "${g.stationName}":`, res.detail);
+                const detail = res.detail || 'KOT print failed';
+                stationErrors.push(`${g.stationName}: ${detail}`);
+                console.warn(`[OnlineOrders] KOT auto-print not dispatched for "${g.stationName}":`, detail);
               }
-            })
-            .catch((e: unknown) => {
-              console.error(`[OnlineOrders] KOT print error for "${g.stationName}":`, (e as Error)?.message);
-            });
+            } catch (e: unknown) {
+              const msg = (e as Error)?.message || String(e);
+              stationErrors.push(`${g.stationName}: ${msg}`);
+              console.error(`[OnlineOrders] KOT print error for "${g.stationName}":`, msg);
+            }
+          }
+          kotPrinted = anyPrinted && stationErrors.length === 0;
+          if (stationErrors.length > 0) {
+            kotError = stationErrors.join('; ');
+          }
         }
       }
     } else {
+      kotSkipped = true;
       console.log('[OnlineOrders] KOT printing skipped (disabled in store settings)');
     }
   } catch (printErr: unknown) {
-    console.error('[OnlineOrders] Automatic KOT trigger failed:', (printErr as Error)?.message);
+    kotError = (printErr as Error)?.message || 'Automatic KOT trigger failed';
+    console.error('[OnlineOrders] Automatic KOT trigger failed:', kotError);
+  }
+
+  for (const listener of orderIngestedListeners) {
+    try {
+      listener({
+        id: createdOrderId,
+        orderNumber: createdOrderNumber,
+        order: raw,
+        kotPrinted,
+        kotSkipped,
+        ...(kotError ? { kotError } : {}),
+      });
+    } catch (listenerErr: unknown) {
+      console.warn('[OnlineOrders] Listener callback error:', (listenerErr as Error)?.message);
+    }
   }
 
   // 8. Auto Send Bill Receipt via WhatsApp with Digital Receipt Link
@@ -732,12 +852,25 @@ export async function ingestOnlineOrder(raw: RawOnlineOrder): Promise<{ ok: bool
     console.error('[OnlineOrders] Automatic WhatsApp trigger failed:', (waErr as Error)?.message);
   }
 
-  return { ok: true, orderId: createdOrderId, orderNumber: createdOrderNumber };
+  return {
+    ok: true,
+    orderId: createdOrderId,
+    orderNumber: createdOrderNumber,
+    kotPrinted,
+    kotSkipped,
+    ...(kotError ? { kotError } : {}),
+  };
 }
 
 let lastOrdersEtag: string | null = null;
 let lastOrdersModified: string | null = null;
 let lastOrdersSyncUrl: string | null = null;
+
+export function resetOnlineOrdersPollingCaches(): void {
+  lastOrdersEtag = null;
+  lastOrdersModified = null;
+  lastOrdersSyncUrl = null;
+}
 
 /** Poll pending online orders from shared host, process them, and send back acknowledgment */
 export async function pollOnlineOrders(syncUrl: string, apiKey: string): Promise<number> {
@@ -794,6 +927,7 @@ export async function pollOnlineOrders(syncUrl: string, apiKey: string): Promise
 
     console.log(`[OnlineOrders] Found ${orders.length} pending online order(s) on shared host`);
     const ackIds: string[] = [];
+    let allIngested = true;
 
     for (const ord of orders) {
       if (!ord || !ord.order_id) continue;
@@ -802,6 +936,7 @@ export async function pollOnlineOrders(syncUrl: string, apiKey: string): Promise
         if (ord.order_id) ackIds.push(ord.order_id);
         if (ord.order_number && ord.order_number !== ord.order_id) ackIds.push(ord.order_number);
       } else {
+        allIngested = false;
         console.error(`[OnlineOrders] Failed to ingest order ${ord.order_id}:`, result.error);
       }
     }
@@ -825,6 +960,10 @@ export async function pollOnlineOrders(syncUrl: string, apiKey: string): Promise
       lastOrdersEtag = null;
       lastOrdersModified = null;
       console.log(`[OnlineOrders] Acknowledged ${ackIds.length} processed order(s)`);
+    } else if (!allIngested) {
+      // Clear conditional cache so failed orders are retried instead of receiving 304.
+      lastOrdersEtag = null;
+      lastOrdersModified = null;
     }
 
     return ackIds.length;

@@ -501,86 +501,102 @@ if ($action === 'publish_receipt') {
  * Allocate sequential Token / Order Number matching FloCafe POS sequence (e.g. TOK-0001, TOK-0002)
  */
 function getNextOrderNumber(string $dataDir): string {
-    $candidateDirs = getCandidateDataDirs($dataDir);
-    $today = date('Y-m-d');
-    $prefix = 'TOK';
-    $nextSeq = 1;
+    if (!is_dir($dataDir)) {
+        @mkdir($dataDir, 0755, true);
+    }
+    $lockFile = $dataDir . '/order_sequence.lock';
+    $lockFp = @fopen($lockFile, 'c+');
+    if ($lockFp) {
+        @flock($lockFp, LOCK_EX);
+    }
 
-    // 1. Cross-check all candidate dirs for the latest sequence record
-    foreach ($candidateDirs as $cDir) {
-        $sFile = $cDir . '/order_sequence.json';
-        if (file_exists($sFile)) {
-            $raw = @file_get_contents($sFile);
-            $data = json_decode($raw ?: '[]', true);
-            if (is_array($data) && ($data['date'] ?? '') === $today) {
-                $nextSeq = max($nextSeq, (int)($data['last_seq'] ?? 0) + 1);
-                if (!empty($data['prefix'])) {
-                    $prefix = $data['prefix'];
+    try {
+        $candidateDirs = getCandidateDataDirs($dataDir);
+        $today = date('Y-m-d');
+        $prefix = 'TOK';
+        $nextSeq = 1;
+
+        // 1. Cross-check all candidate dirs for the latest sequence record
+        foreach ($candidateDirs as $cDir) {
+            $sFile = $cDir . '/order_sequence.json';
+            if (file_exists($sFile)) {
+                $raw = @file_get_contents($sFile);
+                $data = json_decode($raw ?: '[]', true);
+                if (is_array($data) && ($data['date'] ?? '') === $today) {
+                    $nextSeq = max($nextSeq, (int)($data['last_seq'] ?? 0) + 1);
+                    if (!empty($data['prefix'])) {
+                        $prefix = $data['prefix'];
+                    }
                 }
             }
         }
-    }
 
-    // 2. Cross-check with live_data.json across all candidate dirs to ensure sequence is never below POS active/recent orders
-    foreach ($candidateDirs as $cDir) {
-        $liveFile = $cDir . '/live_data.json';
-        if (file_exists($liveFile)) {
-            $liveRaw = @file_get_contents($liveFile);
-            $liveData = json_decode($liveRaw ?: '[]', true);
-            if (is_array($liveData)) {
-                if (!empty($liveData['active_orders']) && is_array($liveData['active_orders'])) {
-                    foreach ($liveData['active_orders'] as $ao) {
-                        if (!empty($ao['order_number']) && preg_match('/^TOK-(\d+)$/i', (string)$ao['order_number'], $m)) {
+        // 2. Cross-check with live_data.json across all candidate dirs to ensure sequence is never below POS active/recent orders
+        foreach ($candidateDirs as $cDir) {
+            $liveFile = $cDir . '/live_data.json';
+            if (file_exists($liveFile)) {
+                $liveRaw = @file_get_contents($liveFile);
+                $liveData = json_decode($liveRaw ?: '[]', true);
+                if (is_array($liveData)) {
+                    if (!empty($liveData['active_orders']) && is_array($liveData['active_orders'])) {
+                        foreach ($liveData['active_orders'] as $ao) {
+                            if (!empty($ao['order_number']) && preg_match('/^TOK-(\d+)$/i', (string)$ao['order_number'], $m)) {
+                                $nextSeq = max($nextSeq, (int)$m[1] + 1);
+                            }
+                        }
+                    }
+                    if (!empty($liveData['recent_bills']) && is_array($liveData['recent_bills'])) {
+                        foreach ($liveData['recent_bills'] as $rb) {
+                            if (!empty($rb['order_number']) && preg_match('/^TOK-(\d+)$/i', (string)$rb['order_number'], $m)) {
+                                $nextSeq = max($nextSeq, (int)$m[1] + 1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Cross-check with pending orders across all candidate dirs
+        foreach ($candidateDirs as $cDir) {
+            $pendingFile = $cDir . '/pending_orders.json';
+            if (file_exists($pendingFile)) {
+                $penRaw = @file_get_contents($pendingFile);
+                $penData = json_decode($penRaw ?: '[]', true);
+                if (is_array($penData)) {
+                    foreach ($penData as $po) {
+                        $pNum = $po['order_number'] ?? ($po['order_id'] ?? '');
+                        if (preg_match('/^TOK-(\d+)$/i', (string)$pNum, $m)) {
                             $nextSeq = max($nextSeq, (int)$m[1] + 1);
                         }
                     }
                 }
-                if (!empty($liveData['recent_bills']) && is_array($liveData['recent_bills'])) {
-                    foreach ($liveData['recent_bills'] as $rb) {
-                        if (!empty($rb['order_number']) && preg_match('/^TOK-(\d+)$/i', (string)$rb['order_number'], $m)) {
-                            $nextSeq = max($nextSeq, (int)$m[1] + 1);
-                        }
-                    }
-                }
             }
         }
-    }
 
-    // 3. Cross-check with pending orders across all candidate dirs
-    foreach ($candidateDirs as $cDir) {
-        $pendingFile = $cDir . '/pending_orders.json';
-        if (file_exists($pendingFile)) {
-            $penRaw = @file_get_contents($pendingFile);
-            $penData = json_decode($penRaw ?: '[]', true);
-            if (is_array($penData)) {
-                foreach ($penData as $po) {
-                    $pNum = $po['order_number'] ?? ($po['order_id'] ?? '');
-                    if (preg_match('/^TOK-(\d+)$/i', (string)$pNum, $m)) {
-                        $nextSeq = max($nextSeq, (int)$m[1] + 1);
-                    }
-                }
+        $orderNumber = $prefix . '-' . str_pad((string)$nextSeq, 4, '0', STR_PAD_LEFT);
+
+        // Save updated sequence across all candidate directories
+        $seqData = json_encode([
+            'date' => $today,
+            'last_seq' => $nextSeq,
+            'prefix' => $prefix,
+            'updated_at' => date('c'),
+        ], JSON_PRETTY_PRINT);
+
+        foreach ($candidateDirs as $cDir) {
+            if (!is_dir($cDir)) {
+                @mkdir($cDir, 0755, true);
             }
+            @file_put_contents($cDir . '/order_sequence.json', $seqData, LOCK_EX);
+        }
+
+        return $orderNumber;
+    } finally {
+        if ($lockFp) {
+            @flock($lockFp, LOCK_UN);
+            @fclose($lockFp);
         }
     }
-
-    $orderNumber = $prefix . '-' . str_pad((string)$nextSeq, 4, '0', STR_PAD_LEFT);
-
-    // Save updated sequence across all candidate directories
-    $seqData = json_encode([
-        'date' => $today,
-        'last_seq' => $nextSeq,
-        'prefix' => $prefix,
-        'updated_at' => date('c'),
-    ], JSON_PRETTY_PRINT);
-
-    foreach ($candidateDirs as $cDir) {
-        if (!is_dir($cDir)) {
-            @mkdir($cDir, 0755, true);
-        }
-        @file_put_contents($cDir . '/order_sequence.json', $seqData, LOCK_EX);
-    }
-
-    return $orderNumber;
 }
 
 // ==========================================
@@ -602,9 +618,24 @@ if ($action === 'submit_order' || $action === 'order') {
         exit;
     }
 
+    // Payment details (parse early so already-paid Razorpay orders are never dropped on transient POS heartbeat dips)
+    $paymentStatus = strtolower(trim((string)($payload['payment_status'] ?? ($payload['paymentStatus'] ?? 'unpaid'))));
+    $paymentMethod = strtolower(trim((string)($payload['payment_method'] ?? ($payload['paymentMethod'] ?? 'cash'))));
+    $paymentId = trim((string)($payload['payment_id'] ?? ($payload['paymentId'] ?? ($payload['razorpay_payment_id'] ?? ''))));
+    $razorpayOrderId = trim((string)($payload['razorpay_order_id'] ?? ''));
+    $razorpaySignature = trim((string)($payload['razorpay_signature'] ?? ''));
+
+    $isPaid = ($paymentStatus === 'paid') || ($paymentId !== '');
+    if ($isPaid) {
+        $paymentStatus = 'paid';
+        if ($paymentMethod === 'cash') {
+            $paymentMethod = 'online';
+        }
+    }
+
     // 1. Verify dynamic store status (checks active POS heartbeat and manual open toggle)
     $dynamicStatus = resolveDynamicStoreStatus($dataDir, $config);
-    if (!$dynamicStatus['store_open']) {
+    if (!$isPaid && !$dynamicStatus['store_open']) {
         http_response_code(400);
         echo json_encode([
             'ok' => false,
@@ -646,21 +677,6 @@ if ($action === 'submit_order' || $action === 'order') {
         exit;
     }
 
-    // Payment details (Razorpay Online / Cash on Delivery)
-    $paymentStatus = strtolower(trim((string)($payload['payment_status'] ?? ($payload['paymentStatus'] ?? 'unpaid'))));
-    $paymentMethod = strtolower(trim((string)($payload['payment_method'] ?? ($payload['paymentMethod'] ?? 'cash'))));
-    $paymentId = trim((string)($payload['payment_id'] ?? ($payload['paymentId'] ?? ($payload['razorpay_payment_id'] ?? ''))));
-    $razorpayOrderId = trim((string)($payload['razorpay_order_id'] ?? ''));
-    $razorpaySignature = trim((string)($payload['razorpay_signature'] ?? ''));
-
-    $isPaid = ($paymentStatus === 'paid') || ($paymentId !== '');
-    if ($isPaid) {
-        $paymentStatus = 'paid';
-        if ($paymentMethod === 'cash') {
-            $paymentMethod = 'online';
-        }
-    }
-
     // Online orders from website do not require a table
     if ($tableNumber === '') {
         $tableNumber = '';
@@ -700,9 +716,10 @@ if ($action === 'submit_order' || $action === 'order') {
 
     // 4. Generate sequential Token / Order Number matching FloCafe POS format (e.g. TOK-0009)
     $orderNumber = getNextOrderNumber($dataDir);
-    // Globally unique order ID for idempotency and backend tracking (e.g. WEB-261120-110509-0009)
+    // Globally unique order ID for idempotency and backend tracking (random suffix avoids same-second collisions)
     $cleanNum = preg_replace('/\D/', '', $orderNumber);
-    $orderId = 'WEB-' . date('ymd-His') . '-' . str_pad($cleanNum, 4, '0', STR_PAD_LEFT);
+    $uniqueSuffix = bin2hex(random_bytes(2));
+    $orderId = 'WEB-' . date('ymd-His') . '-' . str_pad($cleanNum, 4, '0', STR_PAD_LEFT) . '-' . $uniqueSuffix;
 
     // Calculate totals
     $subtotal = 0;

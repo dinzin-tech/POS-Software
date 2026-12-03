@@ -28,6 +28,7 @@ import { ShiftOpenModal } from '@/components/dashboard/ShiftOpenModal';
 import { ShiftCloseModal } from '@/components/dashboard/ShiftCloseModal';
 import { useCashSession } from '@/hooks/useCashSession';
 import { tenantCan } from '@/lib/permissions';
+import { handleOnlineOrderNotification } from '@/lib/online-order-kot';
 import { CashDrawerMovementModal } from '@/components/dashboard/CashDrawerMovementModal';
 import { useCashDrawerMovements } from '@/hooks/useCashDrawerMovements';
 import { usePrinterStore } from '@/hooks/usePrinter';
@@ -413,7 +414,7 @@ export default function POSPage() {
     document.addEventListener('fullscreenchange', syncFullscreen);
 
     const cleanupOnlineOrders = window.electronAPI?.onOnlineOrderReceived?.((data) => {
-      toast.success(`Online Order #${data.orderNumber} arrived!`, { duration: 6000 });
+      void handleOnlineOrderNotification(data);
     });
 
     return () => {
