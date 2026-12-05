@@ -183,6 +183,7 @@ async function run() {
     });
 
     assert('HTML contains lang="fa-IR" and dir="rtl"', html.includes('<html lang="fa-IR" dir="rtl">'));
+    assert('Bill HTML highlights order number with bold and larger font', html.includes('.bill-order-number { font-size: 1.25em; font-weight: bold; }') && html.includes('<td class="bill-order-number">'));
     assert('CSS contains RTL logical properties and bidi styles',
       html.includes('.text-end { text-align: end !important; }') &&
       html.includes('.num { unicode-bidi: isolate; white-space: nowrap; }') &&

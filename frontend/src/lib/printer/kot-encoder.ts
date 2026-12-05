@@ -87,7 +87,9 @@ export function buildKotBytes(
     safePrinterText(enc, thermalSafeHeaderText(`${label('print.kot.station')}: ${stationName}`, `Station: ${thermalSafeMetadataValue(stationName, language, arabicShaping, opts.capabilities)}`, language, arabicShaping, opts.capabilities), warnings, false, arabicShaping, undefined, cols, language).newline();
   }
   const orderNumber = String(order.order_number);
-  safePrinterText(enc, thermalSafeHeaderText(formatOrderNumber(label('pos.orderNumber'), orderNumber), `Order #${thermalSafeMetadataValue(orderNumber, language, arabicShaping, opts.capabilities)}`, language, arabicShaping, opts.capabilities), warnings, false, arabicShaping, undefined, cols, language).newline();
+  enc.newline().align('center').height(2);
+  safePrinterText(enc, thermalSafeHeaderText(formatOrderNumber(label('pos.orderNumber'), orderNumber), `Order #${thermalSafeMetadataValue(orderNumber, language, arabicShaping, opts.capabilities)}`, language, arabicShaping, opts.capabilities), warnings, false, arabicShaping, cols, cols, language).height(1).align('left').newline();
+  enc.newline();
 
   if (order.table) {
     const tableName = String(order.table.name);
@@ -100,7 +102,8 @@ export function buildKotBytes(
   const thermalOrderType = shouldUseOrderTypeFallback(localizedOrderType, thermalCapabilities)
     ? fallbackOrderType
     : thermalSafeHeaderText(localizedOrderType, fallbackOrderType, language, arabicShaping, opts.capabilities);
-  safePrinterText(enc, thermalOrderType, warnings, false, arabicShaping, undefined, cols, language).newline();
+  enc.height(2);
+  safePrinterText(enc, thermalOrderType, warnings, false, arabicShaping, undefined, cols, language).height(1).newline();
 
   if (order.customer) {
     const customerName = String(order.customer.name);

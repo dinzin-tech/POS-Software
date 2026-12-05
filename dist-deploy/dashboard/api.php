@@ -34,30 +34,45 @@ header('Content-Type: application/json; charset=utf-8');
 $action = $_GET['action'] ?? ($_POST['action'] ?? 'data');
 $dataDir = __DIR__ . '/data';
 
-// Set aggressive caching for static catalog and payment config to eliminate server hits
+// Set caching for catalog; keep status/payment_config/orders fresh
 if ($action === 'menu') {
     header('Cache-Control: public, max-age=15, stale-while-revalidate=30');
-} elseif ($action === 'payment_config') {
-    header('Cache-Control: public, max-age=60, stale-while-revalidate=120');
 } else {
     header('Cache-Control: no-cache, no-store, must-revalidate');
     header('Pragma: no-cache');
     header('Expires: 0');
 }
 
-/** Candidate data directories across root, dashboard, and sharedhost-mobile deployments */
+/** Existing valid data directories across root, dashboard, and sharedhost-mobile deployments (never creates bogus nested dirs) */
 function getCandidateDataDirs(string $dataDir): array {
     $parent = dirname($dataDir);
-    $root = dirname($parent);
-    return array_unique(array_filter([
-        $dataDir,
-        $parent . '/data',
-        $parent . '/dashboard/data',
-        $parent . '/sharedhost-mobile/data',
-        $root . '/data',
-        $root . '/dashboard/data',
-        $root . '/sharedhost-mobile/data',
-    ]));
+    $baseName = basename($parent);
+    $dirs = [$dataDir];
+    if ($baseName === 'dashboard' || $baseName === 'sharedhost-mobile') {
+        $webRoot = dirname($parent);
+        foreach ([$webRoot . '/data', $webRoot . '/dashboard/data', $webRoot . '/sharedhost-mobile/data'] as $cand) {
+            if ($cand !== $dataDir && is_dir($cand)) {
+                $dirs[] = $cand;
+            }
+        }
+    } else {
+        foreach ([$parent . '/dashboard/data', $parent . '/sharedhost-mobile/data'] as $cand) {
+            if ($cand !== $dataDir && is_dir($cand)) {
+                $dirs[] = $cand;
+            }
+        }
+    }
+    $unique = [];
+    $seenReal = [];
+    foreach ($dirs as $d) {
+        $rp = @realpath($d);
+        $key = $rp !== false ? $rp : $d;
+        if (!isset($seenReal[$key])) {
+            $seenReal[$key] = true;
+            $unique[] = $d;
+        }
+    }
+    return $unique;
 }
 
 /**
@@ -113,32 +128,35 @@ function resolveDynamicStoreStatus(string $dataDir, array $config): array {
             }
         }
 
-        $ldFile = $dir . '/live_data.json';
-        if (file_exists($ldFile)) {
-            $ldRaw = @file_get_contents($ldFile);
-            $ldData = json_decode($ldRaw ?: '[]', true);
-            if (is_array($ldData)) {
-                $ldTime = 0;
-                if (!empty($ldData['server_received_at'])) {
-                    $ldTime = strtotime($ldData['server_received_at']) ?: 0;
-                } elseif (!empty($ldData['synced_at'])) {
-                    $ldTime = strtotime($ldData['synced_at']) ?: 0;
-                } else {
-                    $ldTime = (int)@filemtime($ldFile);
-                }
-                if ($ldTime > $lastHeartbeat) {
-                    $lastHeartbeat = $ldTime;
-                }
-                if (!empty($ldData['store_status']) && is_array($ldData['store_status']) && $ldTime >= $latestStatusTime) {
-                    $latestStatusTime = $ldTime;
-                    if (isset($ldData['store_status']['is_open'])) {
-                        $manualOpen = !empty($ldData['store_status']['is_open']);
+        // Only fall back to reading full live_data.json if pos_heartbeat.json is absent/stale
+        if ($lastHeartbeat === 0) {
+            $ldFile = $dir . '/live_data.json';
+            if (file_exists($ldFile) && (time() - (int)@filemtime($ldFile)) <= 600) {
+                $ldRaw = @file_get_contents($ldFile);
+                $ldData = json_decode($ldRaw ?: '[]', true);
+                if (is_array($ldData)) {
+                    $ldTime = 0;
+                    if (!empty($ldData['server_received_at'])) {
+                        $ldTime = strtotime($ldData['server_received_at']) ?: 0;
+                    } elseif (!empty($ldData['synced_at'])) {
+                        $ldTime = strtotime($ldData['synced_at']) ?: 0;
+                    } else {
+                        $ldTime = (int)@filemtime($ldFile);
                     }
-                    if (!empty($ldData['store_status']['message'])) {
-                        $statusMessage = $ldData['store_status']['message'];
+                    if ($ldTime > $lastHeartbeat) {
+                        $lastHeartbeat = $ldTime;
                     }
-                    if (!empty($ldData['store_status']['opening_hours'])) {
-                        $openingHours = $ldData['store_status']['opening_hours'];
+                    if (!empty($ldData['store_status']) && is_array($ldData['store_status']) && $ldTime >= $latestStatusTime) {
+                        $latestStatusTime = $ldTime;
+                        if (isset($ldData['store_status']['is_open'])) {
+                            $manualOpen = !empty($ldData['store_status']['is_open']);
+                        }
+                        if (!empty($ldData['store_status']['message'])) {
+                            $statusMessage = $ldData['store_status']['message'];
+                        }
+                        if (!empty($ldData['store_status']['opening_hours'])) {
+                            $openingHours = $ldData['store_status']['opening_hours'];
+                        }
                     }
                 }
             }
@@ -240,13 +258,18 @@ if ($action === 'menu') {
     exit;
 }
 
-// Action: GET PAYMENT CONFIG
+// Action: GET PAYMENT CONFIG (includes live POS open status for pre-checkout verification)
 if ($action === 'payment_config') {
+    $dynamicStatus = resolveDynamicStoreStatus($dataDir, $config);
     echo json_encode([
         'ok' => true,
         'razorpay_enabled' => !empty($config['razorpay_enabled']),
         'razorpay_key_id' => $config['razorpay_key_id'] ?? '',
         'store_name' => $config['store_name'] ?? 'FloCafe Restaurant',
+        'store_open' => $dynamicStatus['store_open'],
+        'pos_online' => $dynamicStatus['pos_online'],
+        'status_text' => $dynamicStatus['status_text'],
+        'message' => $dynamicStatus['message'],
     ]);
     exit;
 }
@@ -447,11 +470,13 @@ if ($action === 'publish_receipt') {
     }
 
     $retentionSeconds = 4 * 86400;
-    $files = glob($receiptsDir . '/*.json');
-    if ($files) {
-        $cutoff = time() - $retentionSeconds;
-        foreach ($files as $f) {
-            if (filemtime($f) < $cutoff) @unlink($f);
+    if (mt_rand(1, 50) === 1) {
+        $files = glob($receiptsDir . '/*.json');
+        if ($files) {
+            $cutoff = time() - $retentionSeconds;
+            foreach ($files as $f) {
+                if (@filemtime($f) < $cutoff) @unlink($f);
+            }
         }
     }
 
@@ -459,28 +484,27 @@ if ($action === 'publish_receipt') {
     $payload['stored_at'] = time();
     $payload['expires_at'] = time() + $retentionSeconds;
 
-    $filePath = $receiptsDir . '/' . $receiptId . '.json';
-    @file_put_contents($filePath, json_encode($payload, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
-
     $aliasNum = !empty($payload['order_number']) ? preg_replace('/[^a-zA-Z0-9_\-]/', '', (string)$payload['order_number']) : '';
     $aliasBill = !empty($payload['bill_number']) ? preg_replace('/[^a-zA-Z0-9_\-]/', '', (string)$payload['bill_number']) : '';
     $aliasOriginal = !empty($payload['original_token']) ? preg_replace('/[^a-zA-Z0-9_\-]/', '', (string)$payload['original_token']) : '';
 
+    $encodedReceipt = json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
     $candidateDirs = getCandidateDataDirs($dataDir);
     foreach ($candidateDirs as $cDir) {
+        if (!is_dir($cDir)) continue;
         $rDir = $cDir . '/receipts';
         if (!is_dir($rDir)) {
             @mkdir($rDir, 0755, true);
         }
-        @file_put_contents($rDir . '/' . $receiptId . '.json', json_encode($payload, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+        @file_put_contents($rDir . '/' . $receiptId . '.json', $encodedReceipt, LOCK_EX);
         if ($aliasNum !== '' && $aliasNum !== $receiptId) {
-            @file_put_contents($rDir . '/' . $aliasNum . '.json', json_encode($payload, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+            @file_put_contents($rDir . '/' . $aliasNum . '.json', $encodedReceipt, LOCK_EX);
         }
         if ($aliasBill !== '' && $aliasBill !== $receiptId) {
-            @file_put_contents($rDir . '/' . $aliasBill . '.json', json_encode($payload, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+            @file_put_contents($rDir . '/' . $aliasBill . '.json', $encodedReceipt, LOCK_EX);
         }
         if ($aliasOriginal !== '' && $aliasOriginal !== $receiptId && $aliasOriginal !== $aliasNum) {
-            @file_put_contents($rDir . '/' . $aliasOriginal . '.json', json_encode($payload, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+            @file_put_contents($rDir . '/' . $aliasOriginal . '.json', $encodedReceipt, LOCK_EX);
         }
     }
 
@@ -531,24 +555,26 @@ function getNextOrderNumber(string $dataDir): string {
             }
         }
 
-        // 2. Cross-check with live_data.json across all candidate dirs to ensure sequence is never below POS active/recent orders
-        foreach ($candidateDirs as $cDir) {
-            $liveFile = $cDir . '/live_data.json';
-            if (file_exists($liveFile)) {
-                $liveRaw = @file_get_contents($liveFile);
-                $liveData = json_decode($liveRaw ?: '[]', true);
-                if (is_array($liveData)) {
-                    if (!empty($liveData['active_orders']) && is_array($liveData['active_orders'])) {
-                        foreach ($liveData['active_orders'] as $ao) {
-                            if (!empty($ao['order_number']) && preg_match('/^TOK-(\d+)$/i', (string)$ao['order_number'], $m)) {
-                                $nextSeq = max($nextSeq, (int)$m[1] + 1);
+        // 2. Cross-check with live_data.json only if sequence file had no entry for today
+        if ($nextSeq === 1) {
+            foreach ($candidateDirs as $cDir) {
+                $liveFile = $cDir . '/live_data.json';
+                if (file_exists($liveFile) && (time() - (int)@filemtime($liveFile)) <= 86400) {
+                    $liveRaw = @file_get_contents($liveFile);
+                    $liveData = json_decode($liveRaw ?: '[]', true);
+                    if (is_array($liveData)) {
+                        if (!empty($liveData['active_orders']) && is_array($liveData['active_orders'])) {
+                            foreach ($liveData['active_orders'] as $ao) {
+                                if (!empty($ao['order_number']) && preg_match('/^TOK-(\d+)$/i', (string)$ao['order_number'], $m)) {
+                                    $nextSeq = max($nextSeq, (int)$m[1] + 1);
+                                }
                             }
                         }
-                    }
-                    if (!empty($liveData['recent_bills']) && is_array($liveData['recent_bills'])) {
-                        foreach ($liveData['recent_bills'] as $rb) {
-                            if (!empty($rb['order_number']) && preg_match('/^TOK-(\d+)$/i', (string)$rb['order_number'], $m)) {
-                                $nextSeq = max($nextSeq, (int)$m[1] + 1);
+                        if (!empty($liveData['recent_bills']) && is_array($liveData['recent_bills'])) {
+                            foreach ($liveData['recent_bills'] as $rb) {
+                                if (!empty($rb['order_number']) && preg_match('/^TOK-(\d+)$/i', (string)$rb['order_number'], $m)) {
+                                    $nextSeq = max($nextSeq, (int)$m[1] + 1);
+                                }
                             }
                         }
                     }
@@ -575,18 +601,16 @@ function getNextOrderNumber(string $dataDir): string {
 
         $orderNumber = $prefix . '-' . str_pad((string)$nextSeq, 4, '0', STR_PAD_LEFT);
 
-        // Save updated sequence across all candidate directories
+        // Save updated sequence across existing valid data directories
         $seqData = json_encode([
             'date' => $today,
             'last_seq' => $nextSeq,
             'prefix' => $prefix,
             'updated_at' => date('c'),
-        ], JSON_PRETTY_PRINT);
+        ]);
 
         foreach ($candidateDirs as $cDir) {
-            if (!is_dir($cDir)) {
-                @mkdir($cDir, 0755, true);
-            }
+            if (!is_dir($cDir)) continue;
             @file_put_contents($cDir . '/order_sequence.json', $seqData, LOCK_EX);
         }
 
@@ -781,12 +805,13 @@ if ($action === 'submit_order' || $action === 'order') {
         'razorpay_signature' => $razorpaySignature,
     ];
 
-    // Atomically append into data/pending_orders.json across all candidate directories
+    // Atomically append into data/pending_orders.json across existing valid data directories
+    if (!is_dir($dataDir)) {
+        @mkdir($dataDir, 0755, true);
+    }
     $candidateDirs = getCandidateDataDirs($dataDir);
     foreach ($candidateDirs as $cDir) {
-        if (!is_dir($cDir)) {
-            @mkdir($cDir, 0755, true);
-        }
+        if (!is_dir($cDir)) continue;
         $pendingOrdersFile = $cDir . '/pending_orders.json';
         $fp = fopen($pendingOrdersFile, 'c+');
         if ($fp && flock($fp, LOCK_EX)) {
@@ -805,7 +830,7 @@ if ($action === 'submit_order' || $action === 'order') {
             }
             ftruncate($fp, 0);
             rewind($fp);
-            fwrite($fp, json_encode($existing, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+            fwrite($fp, json_encode($existing, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
             fflush($fp);
             flock($fp, LOCK_UN);
             fclose($fp);
@@ -842,14 +867,16 @@ if ($action === 'submit_order' || $action === 'order') {
         'stored_at' => time(),
         'expires_at' => time() + $retentionSeconds,
     ];
+    $encodedInitialReceipt = json_encode($initialReceipt, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
     foreach ($candidateDirs as $cDir) {
+        if (!is_dir($cDir)) continue;
         $rDir = $cDir . '/receipts';
         if (!is_dir($rDir)) {
             @mkdir($rDir, 0755, true);
         }
-        @file_put_contents($rDir . '/' . $orderId . '.json', json_encode($initialReceipt, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+        @file_put_contents($rDir . '/' . $orderId . '.json', $encodedInitialReceipt, LOCK_EX);
         if ($orderNumber !== $orderId) {
-            @file_put_contents($rDir . '/' . $orderNumber . '.json', json_encode($initialReceipt, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+            @file_put_contents($rDir . '/' . $orderNumber . '.json', $encodedInitialReceipt, LOCK_EX);
         }
     }
 

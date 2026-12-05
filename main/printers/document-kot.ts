@@ -198,18 +198,26 @@ function kotHeaderLines(header: KotHeaderBlock, options: KotDocumentRenderOption
   lines.push(truncateShapedLine(station, cols, options.arabicShaping, options.language, options.capabilities));
   sourceLines?.push(`${labelOf(header.stationLabel)}: ${header.stationName.text}`);
   sourceControlLines?.push(lines.at(-1) ?? '');
-  lines.push(truncateShapedLine(formatOrderNumberLabel(header.orderNumberLabel, header.orderNumber.text, options.language, options.arabicShaping, options.capabilities), cols, options.arabicShaping, options.language, options.capabilities));
+  lines.push('');
+  sourceLines?.push('');
+  sourceControlLines?.push('');
+  const formattedOrderNumber = `{CENTER}{DOUBLE_HEIGHT}{BOLD}${truncateShapedLine(formatOrderNumberLabel(header.orderNumberLabel, header.orderNumber.text, options.language, options.arabicShaping, options.capabilities), cols, options.arabicShaping, options.language, options.capabilities)}{/BOLD}{/DOUBLE_HEIGHT}{/CENTER}`;
+  lines.push(formattedOrderNumber);
   sourceLines?.push(labelOf(header.orderNumberLabel).replace('{number}', header.orderNumber.text));
-  sourceControlLines?.push(lines.at(-1) ?? '');
+  sourceControlLines?.push(formattedOrderNumber);
+  lines.push('');
+  sourceLines?.push('');
+  sourceControlLines?.push('');
   if (table) {
     lines.push(truncateShapedLine(table, cols, options.arabicShaping, options.language, options.capabilities));
     sourceLines?.push(formatTableLabel(header.table!.label, header.table!.name.text));
     sourceControlLines?.push(lines.at(-1) ?? '');
   }
   if (orderType) {
-    lines.push(truncateShapedLine(orderType, cols, options.arabicShaping, options.language, options.capabilities));
+    const formattedOrderType = `{DOUBLE_HEIGHT}{BOLD}${truncateShapedLine(orderType, cols, options.arabicShaping, options.language, options.capabilities)}{/BOLD}{/DOUBLE_HEIGHT}`;
+    lines.push(formattedOrderType);
     sourceLines?.push(`${labelOf(header.orderType!.label)}: ${header.orderType!.value.text}`);
-    sourceControlLines?.push(lines.at(-1) ?? '');
+    sourceControlLines?.push(formattedOrderType);
   }
   if (header.customer) {
     const customer = thermalSafeText(

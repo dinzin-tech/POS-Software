@@ -424,9 +424,9 @@ export async function ingestOnlineOrder(raw: RawOnlineOrder): Promise<{
               const tz = getSettingValue('timezone') || 'Asia/Kolkata';
               const bucket = dateStampInTimezone(tz);
               db.prepare(`
-                INSERT INTO sequences (name, bucket, current_value)
+                INSERT INTO sequences (name, date, current_value)
                 VALUES ('orders', ?, ?)
-                ON CONFLICT(name, bucket) DO UPDATE SET current_value = MAX(current_value, excluded.current_value)
+                ON CONFLICT(name, date) DO UPDATE SET current_value = MAX(current_value, excluded.current_value)
               `).run(bucket, numPart);
             }
           } catch {
@@ -865,11 +865,17 @@ export async function ingestOnlineOrder(raw: RawOnlineOrder): Promise<{
 let lastOrdersEtag: string | null = null;
 let lastOrdersModified: string | null = null;
 let lastOrdersSyncUrl: string | null = null;
+let lastPollState: { ok: boolean; status?: number; error?: string } = { ok: true };
+
+export function getLastOnlineOrderPollState(): { ok: boolean; status?: number; error?: string } {
+  return lastPollState;
+}
 
 export function resetOnlineOrdersPollingCaches(): void {
   lastOrdersEtag = null;
   lastOrdersModified = null;
   lastOrdersSyncUrl = null;
+  lastPollState = { ok: true };
 }
 
 /** Poll pending online orders from shared host, process them, and send back acknowledgment */
@@ -888,7 +894,7 @@ export async function pollOnlineOrders(syncUrl: string, apiKey: string): Promise
       : `${syncUrl}?action=get_orders`;
 
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 7000);
+    const timeout = setTimeout(() => controller.abort(), 12000);
 
     const headers: Record<string, string> = {
       'X-API-Key': apiKey,
@@ -906,13 +912,17 @@ export async function pollOnlineOrders(syncUrl: string, apiKey: string): Promise
     clearTimeout(timeout);
 
     if (res.status === 304) {
+      lastPollState = { ok: true, status: 304 };
       return 0;
     }
 
     if (!res.ok) {
+      lastPollState = { ok: false, status: res.status, error: `HTTP ${res.status}` };
       console.warn(`[OnlineOrders] Polling failed with HTTP ${res.status}: ${res.statusText}`);
       return 0;
     }
+
+    lastPollState = { ok: true, status: res.status };
 
     const etag = res.headers.get('etag');
     const lastMod = res.headers.get('last-modified');
@@ -934,7 +944,6 @@ export async function pollOnlineOrders(syncUrl: string, apiKey: string): Promise
       const result = await ingestOnlineOrder(ord);
       if (result.ok) {
         if (ord.order_id) ackIds.push(ord.order_id);
-        if (ord.order_number && ord.order_number !== ord.order_id) ackIds.push(ord.order_number);
       } else {
         allIngested = false;
         console.error(`[OnlineOrders] Failed to ingest order ${ord.order_id}:`, result.error);
@@ -947,19 +956,28 @@ export async function pollOnlineOrders(syncUrl: string, apiKey: string): Promise
         ? `${syncUrl}&action=ack_orders`
         : `${syncUrl}?action=ack_orders`;
 
-      await fetch(ackUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-API-Key': apiKey,
-          'Authorization': `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify({ order_ids: ackIds, api_key: apiKey }),
-      }).catch((e) => console.warn('[OnlineOrders] Ack failed:', e?.message));
+      try {
+        const ackRes = await fetch(ackUrl, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-API-Key': apiKey,
+            'Authorization': `Bearer ${apiKey}`,
+          },
+          body: JSON.stringify({ order_ids: ackIds, api_key: apiKey }),
+          signal: AbortSignal.timeout(10000),
+        });
+        if (!ackRes.ok) {
+          console.warn(`[OnlineOrders] Ack failed with HTTP ${ackRes.status}`);
+        } else {
+          console.log(`[OnlineOrders] Acknowledged ${ackIds.length} processed order(s)`);
+        }
+      } catch (e: unknown) {
+        console.warn('[OnlineOrders] Ack failed:', (e as Error)?.message || e);
+      }
 
       lastOrdersEtag = null;
       lastOrdersModified = null;
-      console.log(`[OnlineOrders] Acknowledged ${ackIds.length} processed order(s)`);
     } else if (!allIngested) {
       // Clear conditional cache so failed orders are retried instead of receiving 304.
       lastOrdersEtag = null;
@@ -968,8 +986,10 @@ export async function pollOnlineOrders(syncUrl: string, apiKey: string): Promise
 
     return ackIds.length;
   } catch (err: unknown) {
+    const errMsg = (err as Error)?.message || String(err);
+    lastPollState = { ok: false, error: errMsg };
     if ((err as { name?: string })?.name !== 'AbortError') {
-      console.warn('[OnlineOrders] Polling error:', (err as Error)?.message || err);
+      console.warn('[OnlineOrders] Polling error:', errMsg);
     }
     return 0;
   }

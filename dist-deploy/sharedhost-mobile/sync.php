@@ -96,30 +96,69 @@ $pendingOrdersFile = $dataDir . '/pending_orders.json';
 $completedOrdersFile = $dataDir . '/completed_orders.json';
 $heartbeatFile = $dataDir . '/pos_heartbeat.json';
 
-/** Candidate data directories across root, dashboard, and sharedhost-mobile deployments */
+/** Existing valid data directories across root, dashboard, and sharedhost-mobile deployments (never creates bogus nested dirs) */
 function getCandidateDataDirs(string $dataDir): array {
     $parent = dirname($dataDir);
-    $root = dirname($parent);
-    return array_unique(array_filter([
-        $dataDir,
-        $parent . '/data',
-        $parent . '/dashboard/data',
-        $parent . '/sharedhost-mobile/data',
-        $root . '/data',
-        $root . '/dashboard/data',
-        $root . '/sharedhost-mobile/data',
-    ]));
+    $baseName = basename($parent);
+    $dirs = [$dataDir];
+    if ($baseName === 'dashboard' || $baseName === 'sharedhost-mobile') {
+        $webRoot = dirname($parent);
+        foreach ([$webRoot . '/data', $webRoot . '/dashboard/data', $webRoot . '/sharedhost-mobile/data'] as $cand) {
+            if ($cand !== $dataDir && is_dir($cand)) {
+                $dirs[] = $cand;
+            }
+        }
+    } else {
+        foreach ([$parent . '/dashboard/data', $parent . '/sharedhost-mobile/data'] as $cand) {
+            if ($cand !== $dataDir && is_dir($cand)) {
+                $dirs[] = $cand;
+            }
+        }
+    }
+    $unique = [];
+    $seenReal = [];
+    foreach ($dirs as $d) {
+        $rp = @realpath($d);
+        $key = $rp !== false ? $rp : $d;
+        if (!isset($seenReal[$key])) {
+            $seenReal[$key] = true;
+            $unique[] = $d;
+        }
+    }
+    return $unique;
+}
+
+/** Extract If-None-Match header across Apache/LiteSpeed/FastCGI variants, normalized without W/ or -gzip */
+function extractNormalizedIfNoneMatch(): string {
+    $raw = $_SERVER['HTTP_IF_NONE_MATCH']
+        ?? ($_SERVER['REDIRECT_HTTP_IF_NONE_MATCH'] ?? '');
+    if ($raw === '' && function_exists('getallheaders')) {
+        foreach (getallheaders() as $hK => $hV) {
+            if (strcasecmp($hK, 'If-None-Match') === 0) {
+                $raw = (string)$hV;
+                break;
+            }
+        }
+    }
+    $raw = trim((string)$raw);
+    if ($raw === '') return '';
+    // Strip weak prefix W/ and optional Apache -gzip suffix
+    $raw = preg_replace('/^W\//i', '', $raw) ?? $raw;
+    $raw = trim($raw, "\"' \t\r\n");
+    $raw = preg_replace('/-gzip$/i', '', $raw) ?? $raw;
+    return $raw;
 }
 
 $candidateDirs = getCandidateDataDirs($dataDir);
 
 // Record live POS heartbeat whenever authenticated request reaches sync endpoint
-// Only throttle writing to disk if last write was within 10 seconds to avoid unnecessary disk I/O on every order poll
+// Throttle disk writes to once every 30 seconds to minimize shared-host disk IOPS
 $nowTime = time();
 $hbFile = $dataDir . '/pos_heartbeat.json';
+clearstatcache(true, $hbFile);
 $lastHbWrite = file_exists($hbFile) ? (int)@filemtime($hbFile) : 0;
 
-if (($nowTime - $lastHbWrite) >= 10 || $action === 'set_store_status') {
+if (($nowTime - $lastHbWrite) >= 30 || $action === 'set_store_status') {
     $hbPayload = json_encode([
         'last_seen' => $nowTime,
         'last_seen_iso' => date('c', $nowTime),
@@ -154,10 +193,8 @@ if ($action === 'set_store_status') {
     ];
 
     foreach ($candidateDirs as $cDir) {
-        if (!is_dir($cDir)) {
-            @mkdir($cDir, 0755, true);
-        }
-        @file_put_contents($cDir . '/store_status.json', json_encode($storeStatus, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE), LOCK_EX);
+        if (!is_dir($cDir)) continue;
+        @file_put_contents($cDir . '/store_status.json', json_encode($storeStatus, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE), LOCK_EX);
         if (!$isOpen) {
             @file_put_contents($cDir . '/pos_heartbeat.json', json_encode(['last_seen' => 0, 'last_seen_iso' => null, 'action' => 'closed'], JSON_UNESCAPED_SLASHES), LOCK_EX);
         } else {
@@ -196,16 +233,26 @@ if ($action === 'get_orders') {
             $fingerprintParts[] = $filePath . ':' . $mtime . ':' . $size;
         }
     }
-    $etag = '"' . md5(implode('|', $fingerprintParts)) . '"';
+    $etagHash = md5(implode('|', $fingerprintParts));
+    $etag = '"' . $etagHash . '"';
+    header('Cache-Control: no-store, no-cache, must-revalidate');
     header('ETag: ' . $etag);
     if ($latestMtime > 0) {
         header('Last-Modified: ' . gmdate('D, d M Y H:i:s', $latestMtime) . ' GMT');
     }
 
-    $ifNoneMatch = trim((string)($_SERVER['HTTP_IF_NONE_MATCH'] ?? ''));
-    if ($ifNoneMatch !== '' && $ifNoneMatch === $etag) {
+    $ifNoneMatch = extractNormalizedIfNoneMatch();
+    if ($ifNoneMatch !== '' && $ifNoneMatch === $etagHash) {
         http_response_code(304);
         exit;
+    }
+    $ifModifiedSince = trim((string)($_SERVER['HTTP_IF_MODIFIED_SINCE'] ?? ($_SERVER['REDIRECT_HTTP_IF_MODIFIED_SINCE'] ?? '')));
+    if ($ifNoneMatch === '' && $ifModifiedSince !== '' && $latestMtime > 0) {
+        $imsTime = strtotime($ifModifiedSince);
+        if ($imsTime !== false && $imsTime >= $latestMtime) {
+            http_response_code(304);
+            exit;
+        }
     }
 
     $orders = [];
@@ -279,7 +326,8 @@ if ($action === 'ack_orders') {
                 foreach ($current as $ord) {
                     $id = $ord['order_id'] ?? ($ord['id'] ?? '');
                     $num = $ord['order_number'] ?? '';
-                    if (isset($ackMap[$id]) || (!empty($num) && isset($ackMap[$num]))) {
+                    $isMatch = $id !== '' ? isset($ackMap[$id]) : (!empty($num) && isset($ackMap[$num]));
+                    if ($isMatch) {
                         $ord['acknowledged_at'] = date('c');
                         $ord['status'] = 'synced';
                         $acknowledged[] = $ord;
@@ -291,7 +339,7 @@ if ($action === 'ack_orders') {
             }
             ftruncate($fp, 0);
             rewind($fp);
-            fwrite($fp, json_encode(array_values($pending), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+            fwrite($fp, json_encode(array_values($pending), JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
             fflush($fp);
             flock($fp, LOCK_UN);
             fclose($fp);
@@ -316,7 +364,7 @@ if ($action === 'ack_orders') {
                 }
                 ftruncate($fpC, 0);
                 rewind($fpC);
-                fwrite($fpC, json_encode($history, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+                fwrite($fpC, json_encode($history, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
                 fflush($fpC);
                 flock($fpC, LOCK_UN);
                 fclose($fpC);
@@ -352,8 +400,9 @@ if ($action === 'publish_receipt') {
     $aliasBill = !empty($payload['bill_number']) ? preg_replace('/[^a-zA-Z0-9_\-]/', '', (string)$payload['bill_number']) : '';
     $aliasOriginal = !empty($payload['original_token']) ? preg_replace('/[^a-zA-Z0-9_\-]/', '', (string)$payload['original_token']) : '';
 
-    $encodedReceipt = json_encode($payload, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+    $encodedReceipt = json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
     foreach ($candidateDirs as $cDir) {
+        if (!is_dir($cDir)) continue;
         $rDir = $cDir . '/receipts';
         if (!is_dir($rDir)) {
             @mkdir($rDir, 0755, true);
@@ -416,7 +465,7 @@ if (!is_array($data)) {
 $data['server_received_at'] = date('c');
 $data['status'] = 'active';
 
-// Save separate menu catalog if present
+// Save separate menu catalog if present (compact JSON, only to existing valid data dirs)
 if (isset($data['menu_catalog']) && is_array($data['menu_catalog'])) {
     $menuCatalog = [
         'synced_at' => date('c'),
@@ -424,11 +473,9 @@ if (isset($data['menu_catalog']) && is_array($data['menu_catalog'])) {
         'categories' => $data['menu_catalog']['categories'] ?? [],
         'items' => $data['menu_catalog']['items'] ?? [],
     ];
-    $menuEncoded = json_encode($menuCatalog, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+    $menuEncoded = json_encode($menuCatalog, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
     foreach ($candidateDirs as $cDir) {
-        if (!is_dir($cDir)) {
-            @mkdir($cDir, 0755, true);
-        }
+        if (!is_dir($cDir)) continue;
         @file_put_contents($cDir . '/menu_catalog.json', $menuEncoded, LOCK_EX);
     }
 }
@@ -443,11 +490,9 @@ if (isset($data['store_status']) && is_array($data['store_status'])) {
         'message' => $data['store_status']['message'] ?? ($data['store_status']['is_open'] ? 'Kitchen Active & Accepting Orders' : 'Restaurant POS is closed.'),
         'opening_hours' => $data['store_status']['opening_hours'] ?? null,
     ];
-    $statusEncoded = json_encode($storeStatus, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+    $statusEncoded = json_encode($storeStatus, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
     foreach ($candidateDirs as $cDir) {
-        if (!is_dir($cDir)) {
-            @mkdir($cDir, 0755, true);
-        }
+        if (!is_dir($cDir)) continue;
         @file_put_contents($cDir . '/store_status.json', $statusEncoded, LOCK_EX);
     }
 }
@@ -488,12 +533,14 @@ if ($posMaxSeq > 0) {
                 $currLast = (($sData['date'] ?? '') === $today) ? (int)($sData['last_seq'] ?? 0) : 0;
             }
             $newLast = max($currLast, $posMaxSeq);
-            @file_put_contents($seqFile, json_encode([
-                'date' => $today,
-                'last_seq' => $newLast,
-                'prefix' => 'TOK',
-                'updated_at' => date('c'),
-            ], JSON_PRETTY_PRINT), LOCK_EX);
+            if ($newLast !== $currLast) {
+                @file_put_contents($seqFile, json_encode([
+                    'date' => $today,
+                    'last_seq' => $newLast,
+                    'prefix' => 'TOK',
+                    'updated_at' => date('c'),
+                ]), LOCK_EX);
+            }
         }
     } finally {
         if ($seqLockFp) {
@@ -503,22 +550,25 @@ if ($posMaxSeq > 0) {
     }
 }
 
-// 3. Atomically Write to Storage File
+// 3. Atomically Write to Storage File (compact JSON, single write per unique path)
 $dataFile = $config['data_file'] ?? ($dataDir . '/live_data.json');
-$encoded = json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+$encoded = json_encode($data, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
 if ($encoded === false) {
     http_response_code(500);
     echo json_encode(['ok' => false, 'error' => 'Failed to re-encode payload']);
     exit;
 }
 
-// Use file_put_contents with LOCK_EX for race-condition-free writes
 $bytesWritten = @file_put_contents($dataFile, $encoded, LOCK_EX);
+$primaryReal = @realpath($dataFile);
 foreach ($candidateDirs as $cDir) {
-    if (!is_dir($cDir)) {
-        @mkdir($cDir, 0755, true);
+    if (!is_dir($cDir)) continue;
+    $targetFile = $cDir . '/live_data.json';
+    $targetReal = @realpath($targetFile);
+    if ($targetFile === $dataFile || ($primaryReal !== false && $targetReal === $primaryReal)) {
+        continue;
     }
-    @file_put_contents($cDir . '/live_data.json', $encoded, LOCK_EX);
+    @file_put_contents($targetFile, $encoded, LOCK_EX);
 }
 if ($bytesWritten === false) {
     http_response_code(500);

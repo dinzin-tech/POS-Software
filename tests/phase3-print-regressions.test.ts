@@ -93,6 +93,7 @@ async function run(): Promise<void> {
       assert.match(browserHtml, new RegExp(`lang="${expectedLocale}" dir="ltr"`), `${language}: browser KOT must carry its own locale ${expectedLocale}, not another Devanagari bundle`);
     }
     assert.match(browserHtml, /KOT-PHASE3-001/, `${language}: browser order number`);
+    assert.match(browserHtml, /<p style="margin:6px 0;text-align:center;font-size:13px;font-weight:bold;">.*?KOT-PHASE3-001.*?<\/p>/, `${language}: browser 58mm KOT order number is centered, spaced, larger, and bold`);
     assert.match(browserHtml, /Pending coffee/, `${language}: browser pending item`);
     assert.match(browserHtml, /Oat milk.*x3/, `${language}: browser preserves addon quantity`);
     assert.match(browserHtml, /Less sugar/, `${language}: browser preserves special-instruction content`);
@@ -101,7 +102,10 @@ async function run(): Promise<void> {
     for (const { type, label } of expectedTypes) {
       const typeHtml = frontend.kotWebPrint.generateKotHtml({ ...order, type } as any, { language, stationName: 'Main Kitchen', timezone: 'UTC' });
       assert.match(typeHtml, new RegExp(label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')), `${language}: browser order type ${label}`);
+      assert.match(typeHtml, new RegExp(`font-size:13px;font-weight:bold;">[^<]*${label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`), `${language}: browser 58mm order type is larger and bold`);
     }
+    const typeHtml80 = frontend.kotWebPrint.generateKotHtml({ ...order, type: 'takeaway' } as any, { paperWidth: 80, language, stationName: 'Main Kitchen', timezone: 'UTC' });
+    assert.match(typeHtml80, /font-size:15px;font-weight:bold;/, `${language}: browser 80mm order type is larger and bold`);
 
     const thermalWarnings: any[] = [];
     const thermalText = escPosToText(formatKOT(

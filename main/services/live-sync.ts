@@ -12,7 +12,7 @@ import {
 import { getTenantCurrency } from './refund';
 import { getCurrencyMinorUnitFactor, resolveRegionalSnapshot } from '../countries';
 import { paymentMethodBreakdown } from '../routes/cash-closures';
-import { buildMenuCatalog, getStoreStatus, pollOnlineOrders } from './online-orders';
+import { buildMenuCatalog, getLastOnlineOrderPollState, getStoreStatus, pollOnlineOrders } from './online-orders';
 
 export interface LiveSyncConfig {
   enabled: boolean;
@@ -29,6 +29,17 @@ let orderPollTimer: NodeJS.Timeout | null = null;
 let debounceTimer: NodeJS.Timeout | null = null;
 let isPushing = false;
 let isPollingOrders = false;
+
+let consecutivePushFailures = 0;
+let nextPushAllowedAt = 0;
+let consecutivePollFailures = 0;
+let nextPollAllowedAt = 0;
+
+const PUSH_TIMEOUT_MS = 25_000;
+const PUSH_BACKOFF_BASE_MS = 15_000;
+const PUSH_BACKOFF_MAX_MS = 120_000;
+const POLL_BACKOFF_BASE_MS = 4_000;
+const POLL_BACKOFF_MAX_MS = 60_000;
 
 const COMPARISON_CACHE_TTL_MS = 5 * 60_000;
 type RangeSalesSummary = {
@@ -59,6 +70,10 @@ export function resetLiveSyncCaches(): void {
   comparisonCache = null;
   lastPushedMenuHash = null;
   lastPushedMenuUrl = null;
+  consecutivePushFailures = 0;
+  nextPushAllowedAt = 0;
+  consecutivePollFailures = 0;
+  nextPollAllowedAt = 0;
 }
 
 /** Ensure sync URL points to the sync.php receiving endpoint */
@@ -645,6 +660,13 @@ export async function pushLiveSync(options?: {
     return { ok: true, message: 'Sync already in progress' };
   }
 
+  if (!options?.force && Date.now() < nextPushAllowedAt) {
+    return {
+      ok: false,
+      message: config.lastError || 'Sync paused temporarily for server backoff',
+    };
+  }
+
   isPushing = true;
   try {
     const forceMenu = Boolean(options?.force) || lastPushedMenuUrl !== url;
@@ -652,7 +674,7 @@ export async function pushLiveSync(options?: {
     const sentMenuHash = typeof payload.menu_hash === 'string' ? payload.menu_hash : null;
 
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 12000);
+    const timeout = setTimeout(() => controller.abort(), PUSH_TIMEOUT_MS);
 
     const res = await fetch(url, {
       method: 'POST',
@@ -668,12 +690,19 @@ export async function pushLiveSync(options?: {
     clearTimeout(timeout);
 
     if (!res.ok) {
-      let errMsg = `Server returned HTTP ${res.status}`;
+      let errMsg = res.status === 508
+        ? 'Server resource limit reached (HTTP 508). Sync will retry automatically.'
+        : `Server returned HTTP ${res.status}`;
       try {
         const errJson = (await res.json()) as { error?: string };
         if (errJson?.error) errMsg = String(errJson.error);
       } catch {
         // ignore
+      }
+      if (res.status === 508 || res.status === 429 || res.status >= 500) {
+        consecutivePushFailures += 1;
+        const delay = Math.min(PUSH_BACKOFF_MAX_MS, PUSH_BACKOFF_BASE_MS * (2 ** Math.min(consecutivePushFailures - 1, 3)));
+        nextPushAllowedAt = Date.now() + delay;
       }
       upsertSettings({
         live_sync_last_status: 'error',
@@ -703,6 +732,10 @@ export async function pushLiveSync(options?: {
       return { ok: false, message: errMsg };
     }
 
+    consecutivePushFailures = 0;
+    nextPushAllowedAt = 0;
+    nextPollAllowedAt = 0;
+
     if (sentMenuHash) {
       lastPushedMenuHash = sentMenuHash;
       lastPushedMenuUrl = url;
@@ -718,7 +751,12 @@ export async function pushLiveSync(options?: {
     return { ok: true, message: 'Sync completed successfully' };
   } catch (error: unknown) {
     const err = error as { name?: string; message?: string };
-    const msg = err.name === 'AbortError' ? 'Sync timed out (server took > 12s)' : String(err.message || 'Connection failed');
+    const msg = err.name === 'AbortError'
+      ? 'Sync timed out (server took > 25s)'
+      : String(err.message || 'Connection failed');
+    consecutivePushFailures += 1;
+    const delay = Math.min(PUSH_BACKOFF_MAX_MS, PUSH_BACKOFF_BASE_MS * (2 ** Math.min(consecutivePushFailures - 1, 3)));
+    nextPushAllowedAt = Date.now() + delay;
     upsertSettings({
       live_sync_last_status: 'error',
       live_sync_last_error: msg,
@@ -738,7 +776,7 @@ export async function testLiveSyncConnection(rawUrl: string, rawKey: string): Pr
 
   try {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 8000);
+    const timeout = setTimeout(() => controller.abort(), 10000);
 
     const res = await fetch(url, {
       method: 'GET',
@@ -753,6 +791,10 @@ export async function testLiveSyncConnection(rawUrl: string, rawKey: string): Pr
 
     if (res.status === 401) {
       return { ok: false, message: 'Unauthorized: The API Key entered in POS does not match the api_key in config.php on the server' };
+    }
+
+    if (res.status === 508) {
+      return { ok: false, message: 'Server error: HTTP 508 (Shared host resource limit reached). Background sync will back off automatically.' };
     }
 
     if (!res.ok) {
@@ -790,6 +832,7 @@ export async function testLiveSyncConnection(rawUrl: string, rawKey: string): Pr
 export function triggerLiveSyncDebounced(): void {
   const config = getLiveSyncConfig();
   if (!config.enabled || !config.syncUrl || !config.apiKey) return;
+  if (Date.now() < nextPushAllowedAt) return;
 
   if (debounceTimer) clearTimeout(debounceTimer);
   debounceTimer = setTimeout(() => {
@@ -819,17 +862,29 @@ function restartLiveSyncTimer(): void {
   }, intervalMs);
   if (typeof syncTimer.unref === 'function') syncTimer.unref();
 
-  // Fast polling loop for incoming online orders (every 4 seconds)
+  // Fast polling loop for incoming online orders (every 4 seconds when healthy, exponential backoff on 508/errors)
   orderPollTimer = setInterval(async () => {
-    if (isPollingOrders) return;
+    if (isPollingOrders || Date.now() < nextPollAllowedAt) return;
     isPollingOrders = true;
     try {
       const processedCount = await pollOnlineOrders(config.syncUrl, config.apiKey);
+      const pollState = getLastOnlineOrderPollState();
+      if (pollState.ok) {
+        consecutivePollFailures = 0;
+        nextPollAllowedAt = 0;
+      } else {
+        consecutivePollFailures += 1;
+        const delay = Math.min(POLL_BACKOFF_MAX_MS, POLL_BACKOFF_BASE_MS * (2 ** Math.min(consecutivePollFailures, 4)));
+        nextPollAllowedAt = Date.now() + delay;
+      }
       if (processedCount > 0) {
+        nextPushAllowedAt = 0;
         triggerLiveSyncDebounced();
       }
     } catch {
-      // ignore
+      consecutivePollFailures += 1;
+      const delay = Math.min(POLL_BACKOFF_MAX_MS, POLL_BACKOFF_BASE_MS * (2 ** Math.min(consecutivePollFailures, 4)));
+      nextPollAllowedAt = Date.now() + delay;
     } finally {
       isPollingOrders = false;
     }

@@ -357,7 +357,7 @@ export function generateBillHtml(
       <table>
         ${hasDistinctOrderNumber ? `
         <tr>
-          <td><strong>${escapeHtml(orderNumberLabel)}:</strong> ${directionalValue(meta?.orderNumber ?? null, base)}</td>
+          <td class="bill-order-number"><strong>${escapeHtml(orderNumberLabel)}:</strong> ${directionalValue(meta?.orderNumber ?? null, base)}</td>
           <td class="text-end"><strong>${escapeHtml(L.date)}</strong> ${meta ? escapeHtml(formatReceiptDate(meta.timestamp.text, tenant, LANGUAGES[lang]?.locale ?? lang)) : ''}</td>
         </tr>
         <tr>
@@ -515,6 +515,7 @@ function getPaperStyles(size: PaperSize): string {
     .header h1 { font-size: 24px; margin-bottom: 5px; }
     .bill-details { margin-bottom: 15px; }
     .bill-details table { width: 100%; }
+    .bill-order-number { font-size: 1.25em; font-weight: bold; }
     .items-table { width: 100%; border-collapse: collapse; margin-bottom: 15px; }
     .items-table th, .items-table td { padding: 8px; border-bottom: 1px solid #eee; text-align: start; }
     .items-table th { background: #f5f5f5; font-weight: bold; }

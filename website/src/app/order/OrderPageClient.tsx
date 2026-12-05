@@ -554,17 +554,37 @@ export default function OrderPageClient() {
     }
 
     let razorpayKey = siteConfig.razorpayKeyId || 'rzp_test_5StarNelamangala';
-    try {
-      const cfgUrl = `${defaultApiUrl}?action=payment_config`;
-      const res = await fetch(cfgUrl);
-      if (res.ok) {
-        const cfg = await res.json().catch(() => ({}));
-        if (cfg?.razorpay_key_id && typeof cfg.razorpay_key_id === 'string' && cfg.razorpay_key_id.trim() !== '') {
-          razorpayKey = cfg.razorpay_key_id.trim();
+    let liveCfg: { ok?: boolean; razorpay_key_id?: string; store_open?: boolean; pos_online?: boolean; message?: string } | null = null;
+    for (const baseUrl of [defaultApiUrl, '/sharedhost-mobile/api.php']) {
+      try {
+        const res = await fetch(`${baseUrl}?action=payment_config`, { cache: 'no-store', signal: AbortSignal.timeout(6000) });
+        if (res.ok) {
+          const cfg = await res.json().catch(() => null);
+          if (cfg?.ok) {
+            liveCfg = cfg;
+            break;
+          }
         }
+      } catch {
+        // try next endpoint
       }
-    } catch {
-      // ignore
+    }
+    if (!liveCfg) {
+      setIsSubmitting(false);
+      setCheckoutError('Ordering server is temporarily unavailable. No payment was charged — please try again shortly.');
+      return;
+    }
+    if (liveCfg.store_open === false) {
+      setIsSubmitting(false);
+      setCheckoutError(
+        liveCfg.pos_online === false
+          ? 'Restaurant POS is currently offline. Online orders cannot be sent to the kitchen right now.'
+          : (liveCfg.message || 'Restaurant has temporarily paused online orders.'),
+      );
+      return;
+    }
+    if (liveCfg.razorpay_key_id && typeof liveCfg.razorpay_key_id === 'string' && liveCfg.razorpay_key_id.trim() !== '') {
+      razorpayKey = liveCfg.razorpay_key_id.trim();
     }
 
     const options = {

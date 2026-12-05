@@ -1752,7 +1752,7 @@ function renderEscposLineTemplateV1(payload: any, profile: { columns: number; la
   lines.push(`{CENTER}${title}{/CENTER}`);
   lines.push(bar);
   if (order?.order_number && bill?.bill_number && String(order.order_number).trim() !== String(bill.bill_number).trim()) {
-    lines.push(normalize(printLabel(lang, 'pos.orderNumber').replace('{number}', order.order_number)));
+    lines.push('{DOUBLE_HEIGHT}{BOLD}' + normalize(printLabel(lang, 'pos.orderNumber').replace('{number}', order.order_number)) + '{/BOLD}{/DOUBLE_HEIGHT}');
     lines.push(normalize(printLabel(lang, 'print.invoiceNumber')) + ' ' + bill.bill_number);
   } else {
     lines.push(normalize(printLabel(lang, 'print.invoiceNumber')) + ' ' + (bill.bill_number || order.order_number));

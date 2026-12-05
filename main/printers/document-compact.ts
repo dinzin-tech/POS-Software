@@ -194,26 +194,31 @@ export function renderBillDocumentToCompactLines(
   // Document meta.
   const metaStart = lines.length;
   const metaSourceLines: string[] = [];
+  const metaSourceControlLines: string[] = [];
   if (meta) {
     if (meta.orderNumber && meta.orderNumber.text.trim().length > 0 && meta.orderNumber.text.trim() !== meta.invoiceNumber.text.trim()) {
       const orderText = meta.orderNumberLabel
         ? labelOf(meta.orderNumberLabel).replace('{number}', meta.orderNumber.text)
         : `Order #: ${meta.orderNumber.text}`;
-      lines.push(normalize(orderText));
+      lines.push('{DOUBLE_HEIGHT}{BOLD}' + normalize(orderText) + '{/BOLD}{/DOUBLE_HEIGHT}');
       metaSourceLines.push(orderText);
+      metaSourceControlLines.push(lines.at(-1) ?? '');
     }
     lines.push(normalize(labelOf(meta.billNumberLabel) + ': ' + meta.invoiceNumber.text));
     metaSourceLines.push(labelOf(meta.billNumberLabel) + ': ' + meta.invoiceNumber.text);
+    metaSourceControlLines.push(lines.at(-1) ?? '');
     const date = parseDbTimestamp(meta.timestamp.text);
     const dateText = date.toLocaleDateString(options.locale + '-u-nu-latn', tzOptions) + ' ' + date.toLocaleTimeString(options.locale + '-u-nu-latn', tzOptions);
     lines.push(normalize(labelOf(meta.dateLabel) + ': ' + dateText));
     metaSourceLines.push(labelOf(meta.dateLabel) + ': ' + dateText);
+    metaSourceControlLines.push(lines.at(-1) ?? '');
     if (meta.table) {
       lines.push(truncateShapedLine(meta.table.label.primary.replace('{name}', meta.table.name.text), cols, options.arabicShaping, options.language, options.capabilities));
       metaSourceLines.push(meta.table.label.primary.replace('{name}', meta.table.name.text));
+      metaSourceControlLines.push(lines.at(-1) ?? '');
     }
   }
-  markGroup('document-meta', metaStart, metaSourceLines);
+  markGroup('document-meta', metaStart, metaSourceLines, metaSourceControlLines);
   const customerStart = lines.length;
   const customerSourceLines: string[] = [];
   const customerSourceControlLines: string[] = [];

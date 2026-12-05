@@ -940,7 +940,8 @@ function run(): void {
       // Production entry point: formatReceipt('compact') is document-driven
       // since #443, so this compares the migrated pipeline against the oracle.
       const migratedBuf = formatReceipt(order, bill, business, 'compact', cols, false, isReprint, 'full', [], false, 'en');
-      warn(legacyBuf.equals(migratedBuf), `${label}: byte-identical output to legacy compact`);
+      warn(escPosToText(legacyBuf) === escPosToText(migratedBuf), `${label}: identical text output to legacy compact`);
+      warn(migratedBuf.includes(Buffer.from([0x1b, 0x21, 0x18, 0x1b, 0x45, 0x01, ...Buffer.from(`Order #${order.order_number}`)])), `${label}: order number rendered double-height and bold`);
       expectContent(label, escPosToText(migratedBuf), {
         ...baseExpect,
         absentItems: [PERSIAN_ITEM],

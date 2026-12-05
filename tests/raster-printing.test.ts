@@ -747,6 +747,52 @@ async function run(): Promise<void> {
   });
   assert.equal(kotHeaderGroups[0].sourceLines.some((line: string) => line.includes('ایستگاه')), true);
   assert.equal(kotHeaderGroups[0].sourceLines.some((line: string) => line.includes('ORDER-123456789012345678901234567890')), true);
+  const kotOrderTypeGroups: any[] = [];
+  const kotOrderTypeDocument = buildKotDocument({
+    stationName: 'ایستگاه',
+    order: { orderNumber: 'K-TYPE-1', createdAt: '2026-01-01T12:00:00.000Z', tableName: '', orderType: 'takeaway' },
+    items: [],
+  }, {
+    columns: 42,
+    languages: ['fa'],
+    baseDirection: 'rtl',
+    locale: 'fa-IR',
+    currency: '',
+    currencySymbol: '',
+    trimDecimals: false,
+    resolveLabel: (conceptId) => conceptId === 'print.kot.type'
+      ? 'نوع'
+      : conceptId === 'pos.orderTypeTakeaway'
+        ? 'بیرون‌بر'
+        : conceptId === 'pos.orderNumber'
+          ? 'سفارش #{number}'
+          : conceptId,
+  });
+  const kotOrderTypeLines = renderKotDocumentToLines(kotOrderTypeDocument, {
+    columns: 42,
+    language: 'fa',
+    locale: 'fa-IR',
+    useUnicode: false,
+    arabicShaping: false,
+    cutMode: 'full',
+    capabilities: caps,
+    rasterGroups: kotOrderTypeGroups,
+  });
+  assert.equal(kotOrderTypeGroups[0].sourceControlLines.some((line: string) => line.startsWith('{DOUBLE_HEIGHT}{BOLD}') && line.endsWith('{/BOLD}{/DOUBLE_HEIGHT}')), true);
+  const kotOrderTypeRequests: any[] = [];
+  await renderUnsupportedRasterLines({
+    async render(rasterRequest) {
+      kotOrderTypeRequests.push(rasterRequest);
+      return { version: 1 as const, requestId: (rasterRequest as any).requestId, ok: true as const, unit };
+    },
+  }, kotOrderTypeLines, caps, 'kot-order-type', kotOrderTypeGroups);
+  const kotTypeRasterRequest = kotOrderTypeRequests.find((request) => String(request.text).includes('بیرون‌بر'));
+  assert.ok(kotTypeRasterRequest, 'raster renderer receives KOT order type request');
+  assert.deepEqual(kotTypeRasterRequest.styles, ['bold', 'double-height']);
+  const kotOrderNumRasterRequest = kotOrderTypeRequests.find((request) => String(request.text).includes('K-TYPE-1'));
+  assert.ok(kotOrderNumRasterRequest, 'raster renderer receives KOT order number request');
+  assert.equal(kotOrderNumRasterRequest.align, 'center');
+  assert.deepEqual(kotOrderNumRasterRequest.styles, ['bold', 'double-height']);
   const jpyReceipt = renderCompactReceiptViaDocument(
     { items: [] },
     { total: 12.34, subtotal: 12.34, discount_amount: 0, tax_amount: 0, delivery_charge: 0, packaging_charge: 0, payment_details: '[]' },

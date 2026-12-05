@@ -23,6 +23,7 @@ import {
   makeFinancialPrintRefusalMessage,
 } from '../main/printers/thermal';
 import { matchSupportedPrinterProfile } from '../main/printers/profiles';
+import { measureEscPos } from './helpers/receipt-column-measure';
 import { getCountryByCode, getCurrencySymbol } from '../main/countries';
 import { GENERIC_THERMAL_CAPABILITIES } from '../shared/print/thermal-capabilities';
 
@@ -960,6 +961,8 @@ console.log('\n✅ Test 5d: Bill content toggles are optional and never block pr
   for (const template of ['compact', 'classic']) {
     const hidden = formatReceipt(fixtureOrder, fixtureBill, hiddenBusiness, template, 48, true);
     const text = hidden.toString('utf8');
+    assert(`${template}: sets DOUBLE_HEIGHT + BOLD mode for bill order number`,
+      bytesContain(hidden, [ESC, 0x21, 0x18, ESC, 0x45, 0x01, ...Buffer.from(`Order #${fixtureOrder.order_number}`)]));
     assert(`${template}: hidden optional fields stay hidden`,
       !text.includes('Flo Test Cafe')
       && !text.includes('42 MG Road')
@@ -992,8 +995,13 @@ console.log('\n✅ Test 6: KOT (Kitchen Order Ticket)');
   assert('renders KOT header', text.includes('KITCHEN ORDER TICKET'));
   assert('renders station name', text.includes('Main Kitchen'));
   assert('renders order number', text.includes('ORD-20260421-0001'));
+  assert('centers, spaces, and sets DOUBLE_HEIGHT + BOLD mode for KOT order number',
+    bytesContain(buf, [LF, ESC, 0x61, 0x01, ESC, 0x21, 0x18, ESC, 0x45, 0x01, ...Buffer.from('Order #ORD-20260421-0001'), LF, ESC, 0x61, 0x00, ESC, 0x21, 0x00, LF]));
   assert('renders table number', text.includes('T3'));
   assert('renders localized order type', text.includes('Type: Dine in'));
+  assert('sets DOUBLE_HEIGHT + BOLD mode for Dine-in order type', bytesContain(buf, [ESC, 0x21, 0x18, ESC, 0x45, 0x01, ...Buffer.from('Type: Dine in')]));
+  const takeawayBuf = formatKOT({ ...fixtureOrder, type: 'takeaway' }, fixtureOrder.items, 'Main Kitchen', 48);
+  assert('sets DOUBLE_HEIGHT + BOLD mode for Takeaway order type', bytesContain(takeawayBuf, [ESC, 0x21, 0x18, ESC, 0x45, 0x01, ...Buffer.from('Type: Takeaway')]));
   assert('renders each item with qty prefix', text.includes('2x  Cheeseburger'));
   assert('renders addon "Extra Cheese"', text.includes('+ Extra Cheese'));
   assert('renders addon "Bacon"', text.includes('+ Bacon'));
@@ -1306,6 +1314,48 @@ console.log('\n✅ Test 11: IR country thermal receipt financial-line preservati
   const kotAddonText = kotAddonLine && kotAddonLine.slice(kotAddonLine.indexOf('   + '));
   assert('frontend shaped KOT add-on stays within 42 columns', !!kotAddonText && Array.from(kotAddonText).length <= 42, `${kotAddonText?.length ?? 0} :: ${JSON.stringify(kotAddonText)}`);
   assert('frontend shaped KOT add-on emits no warning', kotWarnings.length === 0);
+
+  const webUsbDineInBytes = Buffer.from(buildKotBytes({
+    order_number: 'KOT-TYPE-1',
+    created_at: new Date('2026-04-21T10:30:00Z').toISOString(),
+    type: 'dine_in',
+    items: [{ quantity: 1, product_name: 'Tea', status: 'pending', addons: [] }],
+  } as any, { paperWidth: 58, language: 'en' }));
+  assert('WebUSB KOT sets double-height + bold for Dine in and resets height',
+    bytesContain(webUsbDineInBytes, [ESC, 0x45, 0x01, GS, 0x21, 0x01, ...Buffer.from('Type: Dine in'), GS, 0x21, 0x00]));
+  const webUsbTakeawayBytes = Buffer.from(buildKotBytes({
+    order_number: 'KOT-TYPE-2',
+    created_at: new Date('2026-04-21T10:30:00Z').toISOString(),
+    type: 'takeaway',
+    items: [{ quantity: 1, product_name: 'Tea', status: 'pending', addons: [] }],
+  } as any, { paperWidth: 80, language: 'en' }));
+  assert('WebUSB KOT sets double-height + bold for Takeaway and resets height',
+    bytesContain(webUsbTakeawayBytes, [ESC, 0x45, 0x01, GS, 0x21, 0x01, ...Buffer.from('Type: Takeaway'), GS, 0x21, 0x00]));
+  const webUsbMeasuredLines = measureEscPos(webUsbDineInBytes).lines.map((line) => line.text);
+  const webUsbOrderIdx = webUsbMeasuredLines.findIndex((line) => line.trim() === 'Order #KOT-TYPE-1');
+  assert('WebUSB KOT centers, spaces, and sets double-height + bold for order number',
+    bytesContain(webUsbDineInBytes, [ESC, 0x45, 0x01, GS, 0x21, 0x01, ...Buffer.from('Order #KOT-TYPE-1'), GS, 0x21, 0x00])
+    && webUsbOrderIdx > 0
+    && /^ {5,}Order #KOT-TYPE-1$/.test(webUsbMeasuredLines[webUsbOrderIdx] ?? '')
+    && webUsbMeasuredLines[webUsbOrderIdx - 1] === ''
+    && webUsbMeasuredLines[webUsbOrderIdx + 1] === '',
+    JSON.stringify({ webUsbOrderIdx, around: webUsbMeasuredLines.slice(Math.max(0, webUsbOrderIdx - 1), webUsbOrderIdx + 2) }));
+
+  const taxBillOrderNumBytes = Buffer.from(buildTaxBillBytes({
+    ...frontendBill,
+    bill_number: 'INV-TAX-1',
+    order: { ...frontendBill.order, order_number: 'ORD-TAX-1' },
+  } as any, frontendTenant, { paperWidth: 80 }, []));
+  assert('WebUSB tax bill sets double-height + bold for order number',
+    bytesContain(taxBillOrderNumBytes, [ESC, 0x45, 0x01, GS, 0x21, 0x01, ...Buffer.from('Order #ORD-TAX-1'), GS, 0x21, 0x00]));
+
+  const detailedBillOrderNumBytes = Buffer.from(buildDetailedReceiptBytes({
+    ...frontendBill,
+    bill_number: 'INV-DET-1',
+    order: { ...frontendBill.order, order_number: 'ORD-DET-1' },
+  } as any, frontendTenant, { paperWidth: 80 }, []));
+  assert('WebUSB detailed bill sets double-height + bold for order number',
+    bytesContain(detailedBillOrderNumBytes, [ESC, 0x45, 0x01, GS, 0x21, 0x01, ...Buffer.from('Order #: ORD-DET-1'), GS, 0x21, 0x00]));
 
   // Greptile P2: ESC/POS control bytes hidden inside an Arabic-bearing label
   // must never reach the raw byte path. BEL (0x07) never occurs in legitimate

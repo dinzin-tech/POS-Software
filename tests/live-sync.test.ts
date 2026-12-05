@@ -26,8 +26,9 @@ const {
   testLiveSyncConnection,
   stopLiveSync,
 } = require('../main/services/live-sync');
-const { pollOnlineOrders } = require('../main/services/online-orders');
+const { pollOnlineOrders, getLastOnlineOrderPollState, resetOnlineOrdersPollingCaches } = require('../main/services/online-orders');
 const http = require('http');
+const { execFileSync, spawn } = require('child_process');
 
 async function main() {
   const db = initTestDb();
@@ -135,6 +136,157 @@ async function main() {
       const p2 = await pollOnlineOrders(mockSyncUrl, 'header_only_secret');
       assertEqual(p2, 0, 'Second poll handles 304 Not Modified cleanly');
       assertEqual(capturedRequests[4].headers['if-none-match'], '"orders-v1"', 'Second poll sends If-None-Match ETag header');
+
+      // 4c. Test HTTP 508 backoff and forced recovery
+      let return508 = true;
+      const backoffRequests: string[] = [];
+      const mock508Server = http.createServer((req: any, res: any) => {
+        req.resume();
+        req.on('end', () => {
+          backoffRequests.push(req.url || '');
+          if (return508) {
+            res.writeHead(508, { 'Content-Type': 'text/plain' });
+            res.end('Resource Limit Is Reached');
+            return;
+          }
+          if ((req.url || '').includes('action=get_orders')) {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: true, count: 0, orders: [] }));
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, message: 'Synced successfully' }));
+        });
+      });
+      await new Promise<void>((resolve) => mock508Server.listen(0, '127.0.0.1', () => resolve()));
+      const port508 = (mock508Server.address() as any).port;
+      const url508 = `http://127.0.0.1:${port508}/sync.php`;
+      try {
+        resetLiveSyncCaches();
+        resetOnlineOrdersPollingCaches();
+        updateLiveSyncConfig({ enabled: true, syncUrl: url508, apiKey: 'key_508' });
+
+        const fail508 = await pushLiveSync();
+        assertEqual(fail508.ok, false, 'HTTP 508 push returns ok=false');
+        assertOrThrow(fail508.message.includes('508'), 'HTTP 508 push surfaces 508 error');
+
+        const reqCountAfterFail = backoffRequests.length;
+        const skippedDuringBackoff = await pushLiveSync();
+        assertEqual(skippedDuringBackoff.ok, false, 'Non-forced push during backoff returns ok=false');
+        assertEqual(backoffRequests.length, reqCountAfterFail, 'Backoff skips redundant HTTP call to overloaded server');
+
+        await pollOnlineOrders(url508, 'key_508');
+        assertEqual(getLastOnlineOrderPollState().ok, false, 'pollOnlineOrders records failed state on HTTP 508');
+        assertEqual(getLastOnlineOrderPollState().status, 508, 'pollOnlineOrders records HTTP 508 status');
+
+        return508 = false;
+        const forcedOk = await pushLiveSync({ force: true });
+        assertEqual(forcedOk.ok, true, 'Forced push bypasses backoff and clears error on 200');
+        await pollOnlineOrders(url508, 'key_508');
+        assertEqual(getLastOnlineOrderPollState().ok, true, 'pollOnlineOrders resets state on 200');
+      } finally {
+        mock508Server.close();
+      }
+
+      // 4d. Real PHP bridge integration test (sync.php + api.php) when php CLI is available
+      let phpAvailable = false;
+      try {
+        execFileSync('php', ['-v'], { stdio: 'ignore' });
+        phpAvailable = true;
+      } catch {
+        phpAvailable = false;
+      }
+      if (phpAvailable) {
+        const phpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'flo-php-bridge-'));
+        const dashDir = path.join(phpRoot, 'dashboard');
+        const dataDir = path.join(dashDir, 'data');
+        fs.mkdirSync(dataDir, { recursive: true });
+        const srcBridge = path.resolve(__dirname, '../sharedhost-mobile');
+        fs.copyFileSync(path.join(srcBridge, 'sync.php'), path.join(dashDir, 'sync.php'));
+        fs.copyFileSync(path.join(srcBridge, 'api.php'), path.join(dashDir, 'api.php'));
+        fs.writeFileSync(
+          path.join(dashDir, 'config.php'),
+          `<?php return ['api_key' => 'php_test_key', 'dashboard_pin' => '', 'store_name' => 'Test Store', 'data_file' => __DIR__ . '/data/live_data.json', 'razorpay_enabled' => true, 'razorpay_key_id' => 'rzp_test_123'];`,
+        );
+
+        const net = require('net');
+        const freePort: number = await new Promise((resolve, reject) => {
+          const srv = net.createServer();
+          srv.listen(0, '127.0.0.1', () => {
+            const addr = srv.address();
+            srv.close(() => resolve(addr.port));
+          });
+          srv.on('error', reject);
+        });
+
+        const phpProc = spawn('php', ['-S', `127.0.0.1:${freePort}`, '-t', phpRoot], { stdio: 'ignore' });
+        const phpSyncUrl = `http://127.0.0.1:${freePort}/dashboard/sync.php`;
+        const phpApiUrl = `http://127.0.0.1:${freePort}/dashboard/api.php`;
+        try {
+          // Wait for PHP server readiness
+          let ready = false;
+          for (let attempt = 0; attempt < 25; attempt++) {
+            try {
+              const r = await fetch(`${phpApiUrl}?action=payment_config`);
+              if (r.ok) { ready = true; break; }
+            } catch {
+              // retry
+            }
+            await new Promise((r) => setTimeout(r, 100));
+          }
+          assertOrThrow(ready, 'PHP bridge test server started');
+
+          const preCfg = await (await fetch(`${phpApiUrl}?action=payment_config`)).json() as any;
+          assertEqual(preCfg.pos_online, false, 'PHP bridge reports pos_online=false before POS sync');
+
+          resetLiveSyncCaches();
+          resetOnlineOrdersPollingCaches();
+          updateLiveSyncConfig({ enabled: true, syncUrl: phpSyncUrl, apiKey: 'php_test_key' });
+          const phpPush = await pushLiveSync({ force: true });
+          assertEqual(phpPush.ok, true, 'POS pushLiveSync succeeds against real sync.php');
+          assertEqual(fs.existsSync(path.join(dashDir, 'dashboard', 'data')), false, 'sync.php never creates bogus nested dashboard/dashboard/data directory');
+          assertEqual(fs.existsSync(path.join(dashDir, 'sharedhost-mobile', 'data')), false, 'sync.php never creates bogus nested dashboard/sharedhost-mobile/data directory');
+
+          const postCfg = await (await fetch(`${phpApiUrl}?action=payment_config`)).json() as any;
+          assertEqual(postCfg.pos_online, true, 'PHP bridge reports pos_online=true after POS sync');
+          assertEqual(postCfg.store_open, true, 'PHP bridge reports store_open=true after POS sync');
+
+          const submitRes = await fetch(`${phpApiUrl}?action=submit_order`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              customer_name: 'PHP Bridge Customer',
+              customer_phone: '9886426278',
+              order_type: 'takeaway',
+              items: [{ id: 'item-1', name: 'Test Coffee', price: 120, quantity: 1 }],
+              total: 120,
+              payment_status: 'paid',
+              payment_method: 'online',
+              payment_id: 'pay_php_test_1',
+            }),
+          });
+          const submitJson = await submitRes.json() as any;
+          assertEqual(submitJson.ok, true, 'api.php submit_order succeeds');
+
+          const ingestedCount = await pollOnlineOrders(phpSyncUrl, 'php_test_key');
+          assertEqual(ingestedCount, 1, 'POS pollOnlineOrders ingests and acknowledges 1 order from real sync.php');
+
+          const afterAckPoll = await pollOnlineOrders(phpSyncUrl, 'php_test_key');
+          assertEqual(afterAckPoll, 0, 'Subsequent poll returns 0 pending orders after ack_orders');
+
+          // Verify Apache-style -gzip ETag still triggers 304 Not Modified on sync.php
+          const firstGet = await fetch(`${phpSyncUrl}?action=get_orders`, { headers: { 'X-API-Key': 'php_test_key' } });
+          const rawEtag = firstGet.headers.get('etag') || '';
+          const gzipEtag = rawEtag.replace(/"$/, '-gzip"');
+          const secondGet = await fetch(`${phpSyncUrl}?action=get_orders`, {
+            headers: { 'X-API-Key': 'php_test_key', 'If-None-Match': gzipEtag },
+          });
+          assertEqual(secondGet.status, 304, 'sync.php honors If-None-Match even with -gzip ETag suffix');
+        } finally {
+          phpProc.kill();
+          try { fs.rmSync(phpRoot, { recursive: true, force: true }); } catch {}
+        }
+      }
     } finally {
       mockSyncServer.close();
     }

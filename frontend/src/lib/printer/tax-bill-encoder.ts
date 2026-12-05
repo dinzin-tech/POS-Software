@@ -218,7 +218,8 @@ export function buildTaxBillBytes(
   // ── Bill Details ─────────────────────────────────────────────────────────
   enc.align('left');
   if (order?.order_number && bill?.bill_number && String(order.order_number).trim() !== String(bill.bill_number).trim()) {
-    safePrinterText(enc, `${labelFor('pos.orderNumber').replace('{number}', order.order_number)}`, warnings, false, arabicShaping, undefined, cols, language).newline();
+    enc.bold(true).height(2);
+    safePrinterText(enc, `${labelFor('pos.orderNumber').replace('{number}', order.order_number)}`, warnings, false, arabicShaping, undefined, cols, language).height(1).bold(false).newline();
     safePrinterText(enc, `${labelFor('print.invoiceNumber')}: ${bill.bill_number}`, warnings, false, arabicShaping, undefined, cols, language).newline();
   } else {
     safePrinterText(enc, `${labelFor('receipt.billNumber')}: ${bill.bill_number}`, warnings, false, arabicShaping, undefined, cols, language).newline();
