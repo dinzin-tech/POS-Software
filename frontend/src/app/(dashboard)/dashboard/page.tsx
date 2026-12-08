@@ -1,12 +1,12 @@
 'use client';
 
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useMemo } from 'react';
 import type { ReactNode } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import Link from 'next/link';
 import { useAuthStore } from '@/store/auth';
 import api from '@/lib/api';
-import { ArrowDownRight, ArrowRight, ArrowUpRight, Banknote, BarChart3, CalendarDays, ChefHat, ChevronDown, ClipboardList, Clock, Download, FileSpreadsheet, FileText, Hourglass, LayoutGrid, Lock, Minus, ReceiptText, RotateCcw, Tags, Timer, TrendingUp, Trophy, Wallet, type LucideIcon } from 'lucide-react';
+import { ArrowDownRight, ArrowRight, ArrowUpDown, ArrowUpRight, Banknote, BarChart3, CalendarDays, ChefHat, ChevronDown, ClipboardList, Clock, Download, FileSpreadsheet, FileText, Hourglass, LayoutGrid, Lock, Minus, Package, ReceiptText, RotateCcw, Search, Tags, Timer, TrendingUp, Trophy, Wallet, type LucideIcon } from 'lucide-react';
 import { useTranslations, useLocale, type AppConfig } from 'use-intl';
 import { Ltr } from '@/components/layout/Ltr';
 import { CashCloseModal } from '@/components/dashboard/CashCloseModal';
@@ -16,9 +16,17 @@ import { useFormatCurrency } from '@/hooks/useFormatCurrency';
 import { useFormatDate } from '@/hooks/useFormatDate';
 import { Button } from '@/components/ui/button';
 import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
+import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { PAYMENT_METHODS } from '@/lib/payment-methods';
@@ -84,8 +92,11 @@ interface FinancialSummary {
 }
 
 interface TopProduct {
-  product_id: number;
+  product_id: string | number;
   product_name: string;
+  product_sku?: string | null;
+  category_id?: string | null;
+  category_name?: string | null;
   total_quantity: number;
   total_revenue: number;
   order_count: number;
@@ -218,14 +229,28 @@ export default function DashboardPage() {
   const [daySummary, setDaySummary] = useState<DaySummary | null>(null);
   const [financialSummary, setFinancialSummary] = useState<FinancialSummary | null>(null);
   const [topProducts, setTopProducts] = useState<TopProduct[]>([]);
+  const [itemSales, setItemSales] = useState<TopProduct[]>([]);
+  const [itemSalesTotalQuantity, setItemSalesTotalQuantity] = useState(0);
+  const [itemSalesLoadedKey, setItemSalesLoadedKey] = useState<string>('');
+  const [itemSalesSearch, setItemSalesSearch] = useState('');
+  const [itemSalesSort, setItemSalesSort] = useState<'quantity' | 'revenue' | 'name'>('quantity');
+  const [itemSalesSortDir, setItemSalesSortDir] = useState<'asc' | 'desc'>('desc');
+  const [includeUnsoldItems, setIncludeUnsoldItems] = useState(false);
   const [recentOrders, setRecentOrders] = useState<RecentOrder[]>([]);
   const [insights, setInsights] = useState<Insights | null>(null);
   const [weeklyComparison, setWeeklyComparison] = useState<WeeklyComparison | null>(null);
   const [loading, setLoading] = useState(true);
   const [isExporting, setIsExporting] = useState(false);
+  const [showGstExportModal, setShowGstExportModal] = useState(false);
+  const [gstExportStart, setGstExportStart] = useState('');
+  const [gstExportEnd, setGstExportEnd] = useState('');
+  const [gstIncludeUnpaid, setGstIncludeUnpaid] = useState(false);
+  const itemSalesSectionRef = useRef<HTMLElement>(null);
+  const itemSalesSearchRef = useRef<HTMLInputElement>(null);
 
   const isOwner = tenantCan(currentTenant, 'dashboard.view');
   const canViewFinancials = tenantCan(currentTenant, 'reports.financial.view');
+  const canExportSales = tenantCan(currentTenant, 'reports.daily-sales.export');
   const fmt = useFormatCurrency();
   // Financial figures require `reports.financial.view`, independently of `dashboard.view`;
   // mask them instead of showing a misleading zero when that permission isn't granted.
@@ -343,6 +368,73 @@ export default function DashboardPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOwner, canViewFinancials, periodMode, selectedDate, selectedMonth]);
 
+  const itemSalesQueryKey = `${range.startDate}:${range.endDate}:${includeUnsoldItems}`;
+  const itemSalesLoading = isOwner && itemSalesLoadedKey !== itemSalesQueryKey;
+
+  useEffect(() => {
+    if (!isOwner) return;
+    const controller = new AbortController();
+    api
+      .get('/reports/item-sales', {
+        params: {
+          start_date: range.startDate,
+          end_date: range.endDate,
+          include_unsold: includeUnsoldItems ? 'true' : 'false',
+        },
+        signal: controller.signal,
+      })
+      .then((res) => {
+        setItemSales(res.data.items || []);
+        setItemSalesTotalQuantity(Number(res.data.totalQuantity || 0));
+      })
+      .catch((err: unknown) => {
+        if (err instanceof Error && (err.name === 'CanceledError' || err.name === 'AbortError')) return;
+        setItemSales([]);
+        setItemSalesTotalQuantity(0);
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setItemSalesLoadedKey(itemSalesQueryKey);
+      });
+    return () => controller.abort();
+  }, [isOwner, range.startDate, range.endDate, includeUnsoldItems, itemSalesQueryKey]);
+
+  const toggleItemSalesSort = (column: 'quantity' | 'revenue' | 'name') => {
+    if (itemSalesSort === column) {
+      setItemSalesSortDir((prev) => (prev === 'desc' ? 'asc' : 'desc'));
+    } else {
+      setItemSalesSort(column);
+      setItemSalesSortDir(column === 'name' ? 'asc' : 'desc');
+    }
+  };
+
+  const filteredItemSales = useMemo(() => {
+    const q = itemSalesSearch.trim().toLowerCase();
+    const list = q
+      ? itemSales.filter((item) =>
+          item.product_name.toLowerCase().includes(q) ||
+          (item.category_name ?? '').toLowerCase().includes(q) ||
+          (item.product_sku ?? '').toLowerCase().includes(q),
+        )
+      : itemSales;
+    const factor = itemSalesSortDir === 'asc' ? 1 : -1;
+    return [...list].sort((a, b) => {
+      if (itemSalesSort === 'name') {
+        return a.product_name.localeCompare(b.product_name) * factor;
+      }
+      if (itemSalesSort === 'revenue') {
+        const diff = (Number(a.total_revenue) - Number(b.total_revenue)) * factor;
+        return diff !== 0 ? diff : a.product_name.localeCompare(b.product_name);
+      }
+      const diff = (Number(a.total_quantity) - Number(b.total_quantity)) * factor;
+      return diff !== 0 ? diff : a.product_name.localeCompare(b.product_name);
+    });
+  }, [itemSales, itemSalesSearch, itemSalesSort, itemSalesSortDir]);
+
+  const scrollToItemSales = () => {
+    itemSalesSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    setTimeout(() => itemSalesSearchRef.current?.focus(), 250);
+  };
+
   // Day-close wizard lives in useCashClose + CashCloseModal; the page
   // only opens it and mounts it.
   const cashClose = useCashClose();
@@ -357,6 +449,30 @@ export default function DashboardPage() {
     openCloseModal(cashCloseView);
     router.replace('/dashboard', { scroll: false });
   }, [cashCloseAction, cashCloseView, openCloseModal, router]);
+
+  const extractExportErrorMessage = async (error: unknown): Promise<string | null> => {
+    if (!error || typeof error !== 'object') return null;
+    const maybeAxios = error as {
+      response?: { status?: number; data?: unknown };
+      message?: string;
+    };
+    const status = maybeAxios.response?.status;
+    const data = maybeAxios.response?.data;
+    if (data instanceof Blob) {
+      try {
+        const text = await data.text();
+        const parsed = JSON.parse(text) as { error?: string };
+        if (parsed?.error) return status ? `${parsed.error} (${status})` : parsed.error;
+      } catch {
+        // non-JSON blob error
+      }
+    } else if (data && typeof data === 'object' && typeof (data as { error?: unknown }).error === 'string') {
+      const msg = (data as { error: string }).error;
+      return status ? `${msg} (${status})` : msg;
+    }
+    if (status) return `HTTP ${status}`;
+    return maybeAxios.message || null;
+  };
 
   const exportDailySales = async (format: 'xlsx' | 'csv') => {
     if (periodMode !== 'day' || isExporting) return;
@@ -379,8 +495,64 @@ export default function DashboardPage() {
         downloadBlob(res.data as Blob, `daily-sales-${selectedDate}-${part}.csv`);
         await new Promise((resolve) => setTimeout(resolve, 1000));
       }
-    } catch {
-      toast.error(tCommon('downloadFailed'));
+    } catch (error: unknown) {
+      const detail = await extractExportErrorMessage(error);
+      console.error('[Dashboard] Daily sales export failed:', detail || error);
+      toast.error(detail ? `${tCommon('downloadFailed')}: ${detail}` : tCommon('downloadFailed'));
+    } finally {
+      setIsExporting(false);
+    }
+  };
+
+  const shiftMonths = (dateStr: string, deltaMonths: number): string => {
+    const [y, m, d] = dateStr.split('-').map(Number);
+    const targetMonthIndex = y * 12 + (m - 1) + deltaMonths;
+    const targetYear = Math.floor(targetMonthIndex / 12);
+    const targetMonth = ((targetMonthIndex % 12) + 12) % 12;
+    const maxDay = new Date(Date.UTC(targetYear, targetMonth + 1, 0)).getUTCDate();
+    const clampedDay = Math.min(d, maxDay);
+    return `${String(targetYear).padStart(4, '0')}-${String(targetMonth + 1).padStart(2, '0')}-${String(clampedDay).padStart(2, '0')}`;
+  };
+
+  const openGstExportModal = () => {
+    setGstExportStart(range.startDate);
+    setGstExportEnd(range.endDate);
+    setShowGstExportModal(true);
+  };
+
+  const exportGstInvoices = async (
+    startDate: string,
+    endDate: string,
+    format: 'xlsx' | 'csv',
+    part: 'invoices' | 'items' = 'invoices',
+    includeUnpaid = false,
+  ) => {
+    if (isExporting) return;
+    if (!startDate || !endDate || startDate > endDate) {
+      toast.error(t('exportInvalidRange'));
+      return;
+    }
+    setIsExporting(true);
+    try {
+      const period = startDate === endDate ? startDate : `${startDate}-to-${endDate}`;
+      const res = await api.get('/reports/gst-invoices/export', {
+        params: {
+          start_date: startDate,
+          end_date: endDate,
+          format,
+          ...(format === 'csv' ? { part } : {}),
+          ...(includeUnpaid ? { include_unpaid: 'true' } : {}),
+        },
+        responseType: 'blob',
+      });
+      const filename = format === 'xlsx'
+        ? `gst-invoices-${period}.xlsx`
+        : `gst-invoices-${period}-${part}.csv`;
+      downloadBlob(res.data as Blob, filename);
+    } catch (error: unknown) {
+      const detail = await extractExportErrorMessage(error);
+      console.error('[Dashboard] GST invoice export failed:', detail || error);
+      toast.error(detail ? `${tCommon('downloadFailed')}: ${detail}` : tCommon('downloadFailed'));
     } finally {
       setIsExporting(false);
     }
@@ -638,7 +810,7 @@ export default function DashboardPage() {
             <Lock size={14} />
             {t('closeShift')}
           </Button>
-          {periodMode === 'day' && (
+          {canExportSales && (
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
                 <Button
@@ -653,15 +825,32 @@ export default function DashboardPage() {
                   <ChevronDown size={14} />
                 </Button>
               </DropdownMenuTrigger>
-              <DropdownMenuContent align="end" className="w-48">
-                <DropdownMenuItem onSelect={() => exportDailySales('xlsx')}>
+              <DropdownMenuContent align="end" className="w-60">
+                <DropdownMenuItem onSelect={() => exportGstInvoices(range.startDate, range.endDate, 'xlsx')}>
                   <FileSpreadsheet size={14} />
-                  {t('exportXlsx')}
+                  {t('exportGstInvoicesXlsx')}
                 </DropdownMenuItem>
-                <DropdownMenuItem onSelect={() => exportDailySales('csv')}>
+                <DropdownMenuItem onSelect={() => exportGstInvoices(range.startDate, range.endDate, 'csv', 'invoices')}>
                   <FileText size={14} />
-                  {t('exportCsv')}
+                  {t('exportGstInvoicesCsv')}
                 </DropdownMenuItem>
+                <DropdownMenuItem onSelect={openGstExportModal}>
+                  <CalendarDays size={14} />
+                  {t('exportCustomRange')}
+                </DropdownMenuItem>
+                {periodMode === 'day' && (
+                  <>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem onSelect={() => exportDailySales('xlsx')}>
+                      <FileSpreadsheet size={14} />
+                      {t('exportXlsx')}
+                    </DropdownMenuItem>
+                    <DropdownMenuItem onSelect={() => exportDailySales('csv')}>
+                      <FileText size={14} />
+                      {t('exportCsv')}
+                    </DropdownMenuItem>
+                  </>
+                )}
               </DropdownMenuContent>
             </DropdownMenu>
           )}
@@ -669,6 +858,119 @@ export default function DashboardPage() {
       </div>
 
       <CashCloseModal model={cashClose} />
+
+      <Dialog open={showGstExportModal} onOpenChange={setShowGstExportModal}>
+        <DialogContent className="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>{t('exportModalTitle')}</DialogTitle>
+            <DialogDescription>{t('exportModalSubtitle')}</DialogDescription>
+          </DialogHeader>
+
+          <div className="space-y-4">
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setGstExportStart(range.startDate);
+                  setGstExportEnd(range.endDate);
+                }}
+                className="rounded-lg border border-border bg-muted/50 px-3 py-1.5 text-xs font-medium text-foreground hover:bg-muted cursor-pointer"
+              >
+                {t('exportPresetCurrent')}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setGstExportStart(shiftMonths(todayLocal, -2));
+                  setGstExportEnd(todayLocal);
+                }}
+                className="rounded-lg border border-border bg-muted/50 px-3 py-1.5 text-xs font-medium text-foreground hover:bg-muted cursor-pointer"
+              >
+                {t('exportPresetLast2Months')}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setGstExportStart(shiftMonths(todayLocal, -3));
+                  setGstExportEnd(todayLocal);
+                }}
+                className="rounded-lg border border-border bg-muted/50 px-3 py-1.5 text-xs font-medium text-foreground hover:bg-muted cursor-pointer"
+              >
+                {t('exportPresetLast3Months')}
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label className="mb-1 block text-xs font-medium text-muted-foreground">
+                  {t('periodStart')}
+                </label>
+                <input
+                  type="date"
+                  value={gstExportStart}
+                  max={todayLocal}
+                  onChange={(e) => setGstExportStart(e.target.value)}
+                  className="h-10 w-full rounded-xl border border-border bg-background px-3 text-sm text-foreground [color-scheme:light] dark:[color-scheme:dark]"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-muted-foreground">
+                  {t('periodEnd')}
+                </label>
+                <input
+                  type="date"
+                  value={gstExportEnd}
+                  max={todayLocal}
+                  onChange={(e) => setGstExportEnd(e.target.value)}
+                  className="h-10 w-full rounded-xl border border-border bg-background px-3 text-sm text-foreground [color-scheme:light] dark:[color-scheme:dark]"
+                />
+              </div>
+            </div>
+
+            <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-foreground select-none">
+              <input
+                type="checkbox"
+                checked={gstIncludeUnpaid}
+                onChange={(e) => setGstIncludeUnpaid(e.target.checked)}
+                className="h-3.5 w-3.5 accent-brand"
+              />
+              {t('exportIncludeUnpaid')}
+            </label>
+
+            <div className="flex flex-col gap-2 pt-2 sm:flex-row sm:flex-wrap">
+              <Button
+                type="button"
+                disabled={isExporting}
+                onClick={() => exportGstInvoices(gstExportStart, gstExportEnd, 'xlsx', 'invoices', gstIncludeUnpaid)}
+                className="flex-1 rounded-xl bg-brand text-white hover:bg-brand-hover"
+              >
+                <FileSpreadsheet size={14} />
+                {t('exportDownloadWorkbook')}
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                disabled={isExporting}
+                onClick={() => exportGstInvoices(gstExportStart, gstExportEnd, 'csv', 'invoices', gstIncludeUnpaid)}
+                className="rounded-xl"
+              >
+                <FileText size={14} />
+                {t('exportDownloadInvoicesCsv')}
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                disabled={isExporting}
+                onClick={() => exportGstInvoices(gstExportStart, gstExportEnd, 'csv', 'items', gstIncludeUnpaid)}
+                className="rounded-xl"
+              >
+                <FileText size={14} />
+                {t('exportDownloadItemsCsv')}
+              </Button>
+            </div>
+          </div>
+        </DialogContent>
+      </Dialog>
 
       {loading ? (
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4" role="status" aria-live="polite">
@@ -849,9 +1151,13 @@ export default function DashboardPage() {
                     {periodMode === 'month' ? t('topProductsMonth') : isToday ? t('topProductsToday') : t('topProducts')}
                   </h2>
                 </div>
-                <Link href="/products" className="flex items-center gap-1 text-xs text-brand hover:text-brand-hover font-medium">
+                <button
+                  type="button"
+                  onClick={scrollToItemSales}
+                  className="flex items-center gap-1 text-xs text-brand hover:text-brand-hover font-medium cursor-pointer"
+                >
                   {t('viewAll')} <ArrowRight size={12} className="rtl-flip" />
-                </Link>
+                </button>
               </div>
               {topProducts.length === 0 ? (
                 <div className="flex min-h-48 flex-col items-center justify-center px-6 py-10 text-center">
@@ -869,7 +1175,7 @@ export default function DashboardPage() {
                         <p className="text-xs text-muted-foreground">{t('productSoldOrders', { quantity: product.total_quantity, orders: product.order_count })}</p>
                       </div>
                       <span className="text-sm font-semibold text-foreground shrink-0">
-                        {fmt(Number(product.total_revenue))}
+                        {fmtFinancial(Number(product.total_revenue))}
                       </span>
                     </div>
                   ))}
@@ -877,6 +1183,142 @@ export default function DashboardPage() {
               )}
             </div>
           </div>
+
+          {/* All Items Sold Breakdown */}
+          <section
+            id="item-sales-breakdown"
+            ref={itemSalesSectionRef}
+            className="mt-5 overflow-hidden rounded-2xl border border-border bg-card shadow-sm"
+          >
+            <div className="flex flex-col gap-3 border-b border-border px-5 py-4 lg:flex-row lg:items-center lg:justify-between">
+              <div className="flex items-center gap-3">
+                <span className="flex size-9 items-center justify-center rounded-xl bg-emerald-100 text-emerald-700 dark:bg-emerald-900/50 dark:text-emerald-300">
+                  <Package size={16} />
+                </span>
+                <div>
+                  <h2 className="font-semibold text-foreground">
+                    {periodMode === 'month' ? t('itemSalesMonth') : isToday ? t('itemSalesToday') : t('itemSales')}
+                  </h2>
+                  <p className="text-xs text-muted-foreground mt-0.5">
+                    {t('itemSalesSummary', { items: itemSales.length, quantity: itemSalesTotalQuantity })}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2.5">
+                <div className="relative flex-1 min-w-48 sm:w-64 sm:flex-none">
+                  <Search size={15} className="pointer-events-none absolute start-3 top-1/2 -translate-y-1/2 text-muted-foreground" />
+                  <input
+                    ref={itemSalesSearchRef}
+                    type="text"
+                    value={itemSalesSearch}
+                    onChange={(e) => setItemSalesSearch(e.target.value)}
+                    placeholder={t('itemSalesSearchPlaceholder')}
+                    className="h-9 w-full rounded-xl border border-border bg-background ps-9 pe-3 text-sm text-foreground outline-none transition-colors focus:border-brand"
+                  />
+                </div>
+                <label className="inline-flex h-9 cursor-pointer items-center gap-2 rounded-xl border border-border bg-background px-3 text-xs font-medium text-foreground hover:bg-muted/60 select-none">
+                  <input
+                    type="checkbox"
+                    checked={includeUnsoldItems}
+                    onChange={(e) => setIncludeUnsoldItems(e.target.checked)}
+                    className="h-3.5 w-3.5 accent-brand"
+                  />
+                  {t('itemSalesIncludeUnsold')}
+                </label>
+              </div>
+            </div>
+
+            {itemSalesLoading ? (
+              <div className="p-6 space-y-2.5">
+                {[1, 2, 3, 4].map((i) => (
+                  <div key={i} className="h-10 rounded-lg bg-muted animate-pulse" />
+                ))}
+              </div>
+            ) : filteredItemSales.length === 0 ? (
+              <div className="flex min-h-40 flex-col items-center justify-center px-6 py-10 text-center">
+                <span className="mb-3 flex size-12 items-center justify-center rounded-2xl bg-muted text-muted-foreground">
+                  <Package size={23} />
+                </span>
+                <p className="text-sm font-medium text-foreground">
+                  {itemSalesSearch.trim() ? t('itemSalesNoMatch') : t('noSalesYet')}
+                </p>
+              </div>
+            ) : (
+              <div className="max-h-[440px] overflow-auto">
+                <table className="w-full text-sm border-collapse">
+                  <thead className="sticky top-0 z-10 bg-muted/85 backdrop-blur-sm border-b border-border text-xs font-semibold text-muted-foreground">
+                    <tr>
+                      <th className="px-4 py-2.5 text-start w-12">#</th>
+                      <th className="px-4 py-2.5 text-start">
+                        <button
+                          type="button"
+                          onClick={() => toggleItemSalesSort('name')}
+                          className="inline-flex items-center gap-1 hover:text-foreground cursor-pointer"
+                        >
+                          {t('itemSalesColItem')}
+                          <ArrowUpDown size={12} className={itemSalesSort === 'name' ? 'text-brand' : 'opacity-50'} />
+                        </button>
+                      </th>
+                      <th className="px-4 py-2.5 text-end">
+                        <button
+                          type="button"
+                          onClick={() => toggleItemSalesSort('quantity')}
+                          className="inline-flex items-center gap-1 hover:text-foreground cursor-pointer"
+                        >
+                          {t('itemSalesColSold')}
+                          <ArrowUpDown size={12} className={itemSalesSort === 'quantity' ? 'text-brand' : 'opacity-50'} />
+                        </button>
+                      </th>
+                      <th className="px-4 py-2.5 text-end hidden sm:table-cell">{t('itemSalesColOrders')}</th>
+                      <th className="px-4 py-2.5 text-end">
+                        <button
+                          type="button"
+                          onClick={() => toggleItemSalesSort('revenue')}
+                          className="inline-flex items-center gap-1 hover:text-foreground cursor-pointer"
+                        >
+                          {t('itemSalesColRevenue')}
+                          <ArrowUpDown size={12} className={itemSalesSort === 'revenue' ? 'text-brand' : 'opacity-50'} />
+                        </button>
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-border">
+                    {filteredItemSales.map((item, idx) => (
+                      <tr key={String(item.product_id)} className="transition-colors hover:bg-muted/40">
+                        <td className="px-4 py-2.5 text-xs text-muted-foreground font-mono">{idx + 1}</td>
+                        <td className="px-4 py-2.5 min-w-0">
+                          <div className="font-medium text-foreground truncate">{item.product_name}</div>
+                          {(item.category_name || item.product_sku) && (
+                            <div className="text-xs text-muted-foreground truncate">
+                              {[item.category_name, item.product_sku].filter(Boolean).join(' · ')}
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-4 py-2.5 text-end">
+                          <span
+                            className={`inline-flex items-center justify-center min-w-9 rounded-full px-2.5 py-0.5 text-xs font-bold font-mono ${
+                              Number(item.total_quantity) > 0
+                                ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                                : 'bg-muted text-muted-foreground'
+                            }`}
+                          >
+                            {item.total_quantity}
+                          </span>
+                        </td>
+                        <td className="px-4 py-2.5 text-end text-muted-foreground font-mono hidden sm:table-cell">
+                          {item.order_count}
+                        </td>
+                        <td className="px-4 py-2.5 text-end font-semibold text-foreground font-mono">
+                          {fmtFinancial(Number(item.total_revenue))}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
 
           <div className="mt-5 grid grid-cols-1 gap-5 lg:grid-cols-2">
             {/* Top Staff */}

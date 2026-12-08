@@ -20,6 +20,13 @@ import {
   serializeDailySalesExportCsv,
   serializeDailySalesExportXlsx,
 } from '../services/daily-sales-export-files';
+import { buildGstInvoiceExportDataset } from '../services/gst-invoice-export';
+import {
+  gstInvoiceExportFilename,
+  serializeGstInvoiceExportCsv,
+  serializeGstInvoiceExportXlsx,
+  type GstInvoiceExportCsvPart,
+} from '../services/gst-invoice-export-files';
 import {
   serializeXReportCsv,
   serializeXReportXlsx,
@@ -405,34 +412,142 @@ router.get('/sales', requirePermission('reports.view'), (req: Request, res: Resp
   }
 });
 
+function parseReportDateWindow(req: Request, res: Response): {
+  startDate: string;
+  endDate: string;
+  windowStart: string;
+  windowEnd: string;
+} | null {
+  const today = reportToday();
+  const startDate = reportDate(req.query.start_date, today);
+  const endDate = reportDate(req.query.end_date, today);
+  if (startDate > endDate) {
+    res.status(400).json({ error: 'start_date must be on or before end_date' });
+    return null;
+  }
+  return {
+    startDate,
+    endDate,
+    windowStart: reportDayBounds(startDate)[0],
+    windowEnd: reportDayBounds(endDate)[1],
+  };
+}
+
+interface ItemSalesRow {
+  product_id: string;
+  product_name: string;
+  product_sku: string | null;
+  category_id: string | null;
+  category_name: string | null;
+  total_quantity: number;
+  total_revenue: number;
+  order_count: number;
+}
+
+function queryItemSales(
+  db: ReturnType<typeof getDatabase>,
+  windowStart: string,
+  windowEnd: string,
+  options: { limit?: number; includeUnsold?: boolean } = {},
+): ItemSalesRow[] {
+  const limitClause = options.limit !== undefined ? 'LIMIT ?' : '';
+  const sql = `
+    SELECT
+      oi.product_id AS product_id,
+      COALESCE(p.name, MAX(oi.product_name)) AS product_name,
+      COALESCE(p.sku, MAX(oi.product_sku)) AS product_sku,
+      c.id AS category_id,
+      c.name AS category_name,
+      COALESCE(SUM(oi.quantity), 0) AS total_quantity,
+      COALESCE(SUM(oi.subtotal), 0) AS total_revenue,
+      COUNT(DISTINCT oi.order_id) AS order_count
+    FROM order_items oi
+    JOIN orders o ON oi.order_id = o.id
+    LEFT JOIN products p ON p.id = oi.product_id
+    LEFT JOIN categories c ON c.id = p.category_id
+    WHERE o.created_at >= ? AND o.created_at < ?
+      AND o.status != 'cancelled'
+      AND (oi.status IS NULL OR oi.status NOT IN ('cancelled', 'voided', 'void_adjustment', 'refunded'))
+    GROUP BY oi.product_id
+    ORDER BY total_quantity DESC, total_revenue DESC, product_name ASC
+    ${limitClause}
+  `;
+  const rows = (options.limit !== undefined
+    ? db.prepare(sql).all(windowStart, windowEnd, options.limit)
+    : db.prepare(sql).all(windowStart, windowEnd)) as ItemSalesRow[];
+
+  if (!options.includeUnsold) {
+    return rows;
+  }
+
+  const soldIds = new Set(rows.map((r) => String(r.product_id)));
+  const catalogRows = db.prepare(`
+    SELECT p.id AS product_id, p.name AS product_name, p.sku AS product_sku,
+      c.id AS category_id, c.name AS category_name
+    FROM products p
+    LEFT JOIN categories c ON c.id = p.category_id
+    WHERE p.is_active = 1
+    ORDER BY p.name ASC
+  `).all() as Array<{
+    product_id: string;
+    product_name: string;
+    product_sku: string | null;
+    category_id: string | null;
+    category_name: string | null;
+  }>;
+
+  const combined = [...rows];
+  for (const row of catalogRows) {
+    if (!soldIds.has(String(row.product_id))) {
+      combined.push({
+        product_id: String(row.product_id),
+        product_name: row.product_name,
+        product_sku: row.product_sku,
+        category_id: row.category_id,
+        category_name: row.category_name,
+        total_quantity: 0,
+        total_revenue: 0,
+        order_count: 0,
+      });
+    }
+  }
+  return combined;
+}
+
 router.get('/topProducts', requirePermission('reports.view'), (req: Request, res: Response) => {
   try {
+    const window = parseReportDateWindow(req, res);
+    if (!window) return;
     const db = getDatabase();
-    const today = reportToday();
-    const startDate = reportDate(req.query.start_date, today);
-    const endDate = reportDate(req.query.end_date, today);
-    if (startDate > endDate) {
-      return res.status(400).json({ error: 'start_date must be on or before end_date' });
-    }
     const requestedLimit = Number(req.query.limit);
     const limit = Number.isInteger(requestedLimit) ? Math.min(Math.max(requestedLimit, 1), 100) : 10;
-    const windowStart = reportDayBounds(startDate)[0];
-    const windowEnd = reportDayBounds(endDate)[1];
 
-    const topProducts = db.prepare(`
-      SELECT oi.product_id, oi.product_name,
-        SUM(oi.quantity) as total_quantity,
-        SUM(oi.subtotal) as total_revenue,
-        COUNT(DISTINCT oi.order_id) as order_count
-      FROM order_items oi
-      JOIN orders o ON oi.order_id = o.id
-      WHERE o.created_at >= ? AND o.created_at < ?
-      GROUP BY oi.product_id
-      ORDER BY total_quantity DESC
-      LIMIT ?
-    `).all(windowStart, windowEnd, limit);
+    const topProducts = queryItemSales(db, window.windowStart, window.windowEnd, { limit });
 
     res.json({ topProducts });
+  } catch (error: any) {
+    console.error("[API] Internal error:", error);
+    res.status(error.statusCode || 500).json({ error: error.statusCode ? error.message : "Internal server error" });
+  }
+});
+
+router.get('/item-sales', requirePermission('reports.view'), (req: Request, res: Response) => {
+  try {
+    const window = parseReportDateWindow(req, res);
+    if (!window) return;
+    const db = getDatabase();
+    const includeUnsold = req.query.include_unsold === 'true' || req.query.include_unsold === '1';
+
+    const items = queryItemSales(db, window.windowStart, window.windowEnd, { includeUnsold });
+    const totalQuantity = items.reduce((sum, item) => sum + Number(item.total_quantity || 0), 0);
+
+    res.json({
+      startDate: window.startDate,
+      endDate: window.endDate,
+      itemCount: items.length,
+      totalQuantity,
+      items,
+    });
   } catch (error: any) {
     console.error("[API] Internal error:", error);
     res.status(error.statusCode || 500).json({ error: error.statusCode ? error.message : "Internal server error" });
@@ -1000,6 +1115,66 @@ router.get('/daily-sales/export', requirePermission('reports.daily-sales.export'
       return res.status(409).json({ error: message });
     }
     console.error('[API] Daily sales export error:', error);
+    res.status(statusCode || 500).json({ error: statusCode ? message : 'Internal server error' });
+  }
+});
+
+// Owner-only GST / Auditor invoice register & full sales export across any date range.
+router.get('/gst-invoices/export', requirePermission('reports.daily-sales.export'), async (req: Request, res: Response) => {
+  try {
+    const isIsoDate = (v: unknown): boolean => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v);
+    if ((req.query.start_date !== undefined && !isIsoDate(req.query.start_date))
+      || (req.query.end_date !== undefined && !isIsoDate(req.query.end_date))) {
+      return res.status(400).json({ error: 'start_date and end_date must be YYYY-MM-DD' });
+    }
+    const window = parseReportDateWindow(req, res);
+    if (!window) return;
+
+    const format = req.query.format === 'csv' ? 'csv' : req.query.format === 'xlsx' ? 'xlsx' : null;
+    if (!format) {
+      return res.status(400).json({ error: 'format must be xlsx or csv' });
+    }
+
+    const validCsvParts = ['invoices', 'summary', 'items', 'invoice-items', 'refunds'] as const;
+    const rawPart = req.query.part;
+    let part: GstInvoiceExportCsvPart | undefined;
+    if (rawPart !== undefined) {
+      if (typeof rawPart !== 'string' || !(validCsvParts as readonly string[]).includes(rawPart)) {
+        return res.status(400).json({ error: 'part must be invoices, summary, items, invoice-items, or refunds' });
+      }
+      part = rawPart as GstInvoiceExportCsvPart;
+    }
+
+    const includeUnpaid = req.query.include_unpaid === 'true' || req.query.include_unpaid === '1';
+    const dataset = buildGstInvoiceExportDataset({
+      startDate: window.startDate,
+      endDate: window.endDate,
+      includeUnpaid,
+    });
+    const filename = gstInvoiceExportFilename(window.startDate, window.endDate, format, part);
+
+    if (format === 'xlsx') {
+      const buffer = await serializeGstInvoiceExportXlsx(dataset, {
+        fractionDigits: getCurrencyFractionDigits(dataset.summary.currency),
+      });
+      res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+      return res.send(buffer);
+    }
+
+    const csv = serializeGstInvoiceExportCsv(dataset, part ?? 'invoices');
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    return res.send(csv);
+  } catch (error: unknown) {
+    const statusCode = typeof error === 'object' && error !== null
+      ? (error as { statusCode?: number }).statusCode
+      : undefined;
+    const message = error instanceof Error ? error.message : 'Internal server error';
+    if (statusCode === 409) {
+      return res.status(409).json({ error: message });
+    }
+    console.error('[API] GST invoice export error:', error);
     res.status(statusCode || 500).json({ error: statusCode ? message : 'Internal server error' });
   }
 });

@@ -1,0 +1,9 @@
+DirectoryIndex index.php
+
+<IfModule mod_expires.c>
+  ExpiresActive Off
+</IfModule>
+
+RewriteEngine On
+RewriteCond %{REQUEST_FILENAME} !-f
+RewriteRule ^ index.php [QSA,L]

@@ -12,6 +12,9 @@ RewriteRule ^sharedhost-mobile/(.*)$ /dashboard/$1 [L,QSA]
   RewriteRule ^(.*)$ https://%{HTTP_HOST}%{REQUEST_URI} [L,R=301]
 </IfModule>
 
+# Exclude /api/fivestar/* reverse-proxy bridge from root rewrite rules
+RewriteRule ^api/fivestar(/|$) - [L]
+
 # 2. Allow existing files and folders (including /sharedhost-mobile/) to be served directly
 RewriteCond %{REQUEST_FILENAME} -f [OR]
 RewriteCond %{REQUEST_FILENAME} -d
