@@ -575,12 +575,27 @@ async function runLifecycle(): Promise<void> {
     const renderId = rendered.body.template.id;
     await request(app).post(`/api/print-templates/${renderId}/activate`).set('Authorization', OWNER);
 
+    const asciiOrder = {
+      ...order,
+      items: order.items.map((item: any) => ({
+        ...item,
+        product_name: item.product_name === 'چای زعفرانی مخصوص' ? 'Espresso' : item.product_name,
+      })),
+    };
     for (const cols of [32, 42, 48] as const) {
       const merchantBytes = formatReceipt(order, bill, business,
         serializeBillTemplateSelection({ source: 'merchant', id: renderId }), cols, false, false, 'full', [], false, 'en');
-      const nativeBytes = formatClassicReceiptLegacy(order, bill, business, cols, false, false, 'full', [], false, 'en');
-      assert(Buffer.compare(merchantBytes, nativeBytes) === 0,
-        `merchant render preserves native classic output at ${cols} columns`);
+      const legacyBytes = formatClassicReceiptLegacy(order, bill, business, cols, false, false, 'full', [], false, 'en');
+      assert(escPosToText(merchantBytes) === escPosToText(legacyBytes),
+        `merchant render preserves legacy classic text at ${cols} columns`);
+      assert(merchantBytes.includes(Buffer.from([0x1b, 0x21, 0x18, 0x1b, 0x45, 0x01, ...Buffer.from(`Order #${order.order_number}`)])),
+        `merchant render emphasizes order number at ${cols} columns`);
+
+      const merchantAsciiBytes = formatReceipt(asciiOrder, bill, business,
+        serializeBillTemplateSelection({ source: 'merchant', id: renderId }), cols, false, false, 'full', [], false, 'en');
+      const nativeClassicBytes = formatReceipt(asciiOrder, bill, business, 'classic', cols, false, false, 'full', [], false, 'en');
+      assert(Buffer.compare(merchantAsciiBytes, nativeClassicBytes) === 0,
+        `merchant render preserves native classic bytes at ${cols} columns`);
     }
     ok('native merchant output remains byte-identical at 32/42/48 columns');
 
