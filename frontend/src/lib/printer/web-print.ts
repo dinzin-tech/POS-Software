@@ -448,6 +448,13 @@ export function generateBillHtml(
 
     <!-- Footer -->
     <div class="footer">
+      ${messages?.coupon?.code?.text ? `
+      <div style="margin:8px 0;padding:8px;border:1.5px dashed #000;text-align:center;">
+        <div style="font-size:11px;font-weight:700;">LUCKY DRAW COUPON</div>
+        <div style="font-size:15px;font-weight:800;letter-spacing:1px;margin:2px 0;">${escapeHtml(messages.coupon.code.text)}</div>
+        <div style="font-size:11px;">Campaign Points: ${escapeHtml(messages.coupon.points)} pts</div>
+      </div>
+      ` : ''}
       ${messages?.footerNote ? `<p>${escapeHtml(messages.footerNote.text)}</p>` : `<p>${escapeHtml(L.thankYou)}</p>`}
       ${hasTax ? `<p>${escapeHtml(L.taxIncluded)}</p>` : ''}
       <p class="powered-by">${escapeHtml(RECEIPT_BRANDING_NAME)}</p>

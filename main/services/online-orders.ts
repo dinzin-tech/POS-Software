@@ -18,6 +18,7 @@ import { isKotItemPending } from '../../shared/print';
 import { notifyOrderUpdated } from './kds';
 import * as whatsapp from './whatsapp';
 import * as whatypie from './whatypie';
+import { issueCouponForBill, pushCampaignCouponsToProduction, type CampaignCouponRow } from './campaign';
 import { parsePhoneE164 } from '../lib/phone';
 
 export interface OnlineOrderCustomer {
@@ -56,6 +57,7 @@ export interface RawOnlineOrder {
   paid_amount?: number;
   razorpay_order_id?: string;
   razorpay_signature?: string;
+  coupon_code?: string;
   created_at?: string;
 }
 
@@ -76,14 +78,25 @@ export function addOrderIngestedListener(fn: OrderIngestedListener): () => void 
   };
 }
 
+function sanitizeCatalogImageUrl(imageUrl: string | null | undefined): string {
+  const trimmed = typeof imageUrl === 'string' ? imageUrl.trim() : '';
+  if (!trimmed || /^data:/i.test(trimmed)) return '';
+  return trimmed;
+}
+
 /** Build live dynamic menu catalog and categories for website sync */
 export function buildMenuCatalog(db: ReturnType<typeof getDatabase>) {
-  const categories = db.prepare(`
+  const rawCategories = db.prepare(`
     SELECT id, name, slug, description, image_url, sort_order
     FROM categories
     WHERE deleted_at IS NULL AND is_active = 1
     ORDER BY sort_order ASC, name ASC
-  `).all() as { id: string; name: string; slug: string; description?: string; image_url?: string; sort_order: number }[];
+  `).all() as { id: string; name: string; slug: string; description?: string; image_url?: string | null; sort_order: number }[];
+
+  const categories = rawCategories.map((c) => ({
+    ...c,
+    image_url: sanitizeCatalogImageUrl(c.image_url) || null,
+  }));
 
   const products = db.prepare(`
     SELECT p.id, p.category_id, p.name, p.description, p.price, p.image_url,
@@ -135,7 +148,7 @@ export function buildMenuCatalog(db: ReturnType<typeof getDatabase>) {
       category: catSlug,
       category_name: p.category_name || 'Specialties',
       category_id: p.category_id || '',
-      image: p.image_url || '',
+      image: sanitizeCatalogImageUrl(p.image_url),
       tags: tagList,
       spiceLevel,
       isBestseller,
@@ -349,6 +362,7 @@ export async function ingestOnlineOrder(raw: RawOnlineOrder): Promise<{
   let createdCustomerId: string | null = null;
   let billId: number | null = null;
   let billNumber: string = '';
+  const couponHolder: { value: CampaignCouponRow | null } = { value: null };
   const subtotal = Number(raw.subtotal || raw.total || 0);
   const taxAmount = Number(raw.tax_amount || 0);
   const delCharge = Number(raw.delivery_fee || 0);
@@ -577,6 +591,22 @@ export async function ingestOnlineOrder(raw: RawOnlineOrder): Promise<{
         now(),
       );
       billId = Number(billRes.lastInsertRowid);
+      if (isPrepaid && billId && raw.customer?.phone) {
+        try {
+          couponHolder.value = issueCouponForBill({
+            billId,
+            orderId,
+            billNumber,
+            orderNumber,
+            source: 'website',
+            customerId,
+            customerName: raw.customer.name,
+            customerPhone: raw.customer.phone,
+            billTotal: grandTotal,
+            preassignedCouponCode: raw.coupon_code || null,
+          });
+        } catch { /* non-fatal */ }
+      }
     });
   } catch (err: unknown) {
     console.error('[OnlineOrders] Transaction failure while saving order:', err);
@@ -738,6 +768,7 @@ export async function ingestOnlineOrder(raw: RawOnlineOrder): Promise<{
       payment_status: paymentStatus.toUpperCase(),
       payment_method: (raw.payment_method || (isPrepaid ? 'ONLINE' : 'CASH')).toUpperCase(),
       payment_id: raw.payment_id || '',
+      ...(couponHolder.value ? { coupon_code: couponHolder.value.coupon_code, coupon_points: couponHolder.value.points } : {}),
       store_name: storeName,
       store_address: storeAddress,
       store_phone: storePhone,
@@ -847,7 +878,27 @@ export async function ingestOnlineOrder(raw: RawOnlineOrder): Promise<{
       customerId: createdCustomerId,
       templateContext: tplContext,
       templateVariables: tplVars.length > 0 ? tplVars : undefined,
+    }).finally(() => {
+      const issuedCoupon = couponHolder.value;
+      if (issuedCoupon && !issuedCoupon.whatsapp_sent) {
+        whatypie.sendCampaignCouponWhatsApp({
+          phone: issuedCoupon.customer_phone_raw || raw.customer.phone,
+          couponCode: issuedCoupon.coupon_code,
+          billNumber: issuedCoupon.bill_number,
+          billTotal: issuedCoupon.bill_total,
+          points: issuedCoupon.points,
+          customerName: issuedCoupon.customer_name,
+          billId,
+          customerId: createdCustomerId,
+          userId: 'system',
+        }).catch((couponWaErr) => {
+          console.error('[OnlineOrders] Coupon WhatsApp trigger failed:', couponWaErr?.message);
+        });
+      }
     });
+    if (couponHolder.value) {
+      void pushCampaignCouponsToProduction().catch(() => {});
+    }
   } catch (waErr: unknown) {
     console.error('[OnlineOrders] Automatic WhatsApp trigger failed:', (waErr as Error)?.message);
   }

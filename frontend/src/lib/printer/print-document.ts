@@ -205,6 +205,7 @@ export function buildBillPrintData(bill: Bill, opts: BillBusinessOptions = {}): 
       pointsBalance: Object.prototype.hasOwnProperty.call(bill || {}, 'points_balance')
         ? Number(bill?.points_balance) || 0
         : null,
+      ...(bill?.coupon_code ? { couponCode: String(bill.coupon_code), couponPoints: Number(bill?.coupon_points) || 0 } : {}),
     },
     business: {
       name: String(opts.businessName ?? ''),

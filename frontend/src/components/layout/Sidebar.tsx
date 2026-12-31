@@ -22,6 +22,7 @@ import {
   Moon,
   Monitor,
   Boxes,
+  Trophy,
   type LucideIcon,
 } from 'lucide-react';
 import { useTranslations, type AppConfig } from 'use-intl';
@@ -61,8 +62,10 @@ type NavKey = keyof AppConfig['Messages']['nav'];
 interface NavItem {
   href: string;
   labelKey: NavKey;
+  staticLabel?: string;
   icon: LucideIcon;
   permission: PermissionId;
+  secondaryPermission?: PermissionId;
   businessTypes: string[] | null;
 }
 
@@ -77,6 +80,7 @@ const ALL_NAV_ITEMS: NavItem[] = [
   { href: '/tables', labelKey: 'tables', icon: Grid3X3, permission: 'tables.view', businessTypes: ['restaurant'] },
   { href: '/settings?tab=kds', labelKey: 'kds', icon: ChefHat, permission: 'kitchen.stations.manage', businessTypes: ['restaurant'] },
   { href: '/customers', labelKey: 'customers', icon: Users, permission: 'customers.view', businessTypes: null },
+  { href: '/lucky-draw', labelKey: 'dashboard', staticLabel: 'Lucky Draw', icon: Trophy, permission: 'reports.view', secondaryPermission: 'customers.view', businessTypes: null },
   { href: '/staff', labelKey: 'staff', icon: UserCog, permission: 'staff.view', businessTypes: null },
   { href: '/settings', labelKey: 'settings', icon: Settings, permission: 'settings.view', businessTypes: null },
 ];
@@ -117,7 +121,8 @@ export default function AppSidebar() {
             'payment-methods.manage', 'cloud.manage', 'cloud.account.manage', 'google-drive.manage',
             'database.manage', 'mobile-access.manage', 'kitchen.stations.manage', 'whatsapp.manage',
           ].some((permission) => tenantCan(currentTenant, permission as PermissionId))
-        : tenantCan(currentTenant, item.permission);
+        : tenantCan(currentTenant, item.permission)
+          || (item.secondaryPermission ? tenantCan(currentTenant, item.secondaryPermission) : false);
     return permitted
       && (item.businessTypes === null || item.businessTypes.includes(businessType));
   });
@@ -198,7 +203,7 @@ export default function AppSidebar() {
                 const isActive = !hrefQuery && (pathname === hrefPath || pathname?.startsWith(hrefPath + '/'));
                 return (
                   <SidebarMenuItem key={item.href}>
-                    <SidebarMenuButton asChild isActive={isActive} tooltip={t(item.labelKey)}>
+                    <SidebarMenuButton asChild isActive={isActive} tooltip={item.staticLabel || t(item.labelKey)}>
                       <Link href={item.href} onClick={closeMobile}>
                         <span className="relative flex size-4 shrink-0 items-center justify-center">
                           <item.icon className="size-4 shrink-0" />
@@ -206,7 +211,7 @@ export default function AppSidebar() {
                             <span aria-label="Email verification required" className="absolute -end-1 -top-1 h-2 w-2 rounded-full bg-red-500 ring-2 ring-sidebar" />
                           )}
                         </span>
-                        <span>{t(item.labelKey)}</span>
+                        <span>{item.staticLabel || t(item.labelKey)}</span>
                       </Link>
                     </SidebarMenuButton>
                   </SidebarMenuItem>

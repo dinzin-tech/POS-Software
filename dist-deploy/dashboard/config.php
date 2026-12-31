@@ -21,6 +21,12 @@ return [
     'dashboard_pin' => '',
 
     /**
+     * Standalone Campaign Admin PIN (/campaign-admin.php):
+     * Separate PIN/password protecting the Lucky Draw & Coupon Campaign Admin Panel.
+     */
+    'campaign_admin_pin' => '2026',
+
+    /**
      * Default Restaurant / Store Name (used if not yet pushed from POS).
      */
     'store_name' => 'FloCafe Restaurant',

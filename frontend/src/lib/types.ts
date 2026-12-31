@@ -251,6 +251,9 @@ export interface Bill {
   points_redeemed?: number;
   /** Running loyalty balance when supplied by a print/order API. */
   points_balance?: number | null;
+  /** Lucky draw coupon issued for this bill during an active campaign. */
+  coupon_code?: string | null;
+  coupon_points?: number | null;
 }
 
 export interface TaxSnapshot {

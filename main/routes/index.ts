@@ -38,6 +38,7 @@ import { supportTicketRoutes } from './support-ticket';
 import { diagnosticsRoutes } from './diagnostics';
 import { authorizationRoutes } from './authorization';
 import { liveSyncRoutes } from './live-sync';
+import { campaignRoutes } from './campaign';
 import { getDatabase, getSettingValue, getCachedPairingCode, setCachedPairingCode } from '../db';
 
 import { getActiveCountryPack } from '../services/tax';
@@ -105,6 +106,7 @@ export function registerRoutes(app: Express): void {
   app.use('/api/print-templates', printTemplateRoutes);
   app.use('/api/whatsapp', whatsappRoutes);
   app.use('/api/live-sync', liveSyncRoutes);
+  app.use('/api/campaign', campaignRoutes);
   app.use('/api/support-ticket', supportTicketRoutes);
   app.use('/api/diagnostics', diagnosticsRoutes);
   app.use('/api/authorization', authorizationRoutes);

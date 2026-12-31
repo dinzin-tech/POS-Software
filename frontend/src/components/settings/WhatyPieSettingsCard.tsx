@@ -38,6 +38,7 @@ export interface WhatyPieConfig {
   sendOnOrderStatus: boolean;
   templateOrderStatus: string;
   templateBill: string;
+  templateCoupon?: string;
 }
 
 export function WhatyPieSettingsCard() {
@@ -50,6 +51,9 @@ export function WhatyPieSettingsCard() {
   const [sendOnOrderStatus, setSendOnOrderStatus] = useState(true);
   const [templateOrderStatus, setTemplateOrderStatus] = useState('');
   const [templateBill, setTemplateBill] = useState('');
+  const [templateCoupon, setTemplateCoupon] = useState('');
+  const [testCouponPhone, setTestCouponPhone] = useState('');
+  const [sendingTestCoupon, setSendingTestCoupon] = useState(false);
 
   const [showKey, setShowKey] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -98,6 +102,7 @@ export function WhatyPieSettingsCard() {
           setSendOnOrderStatus(cfg.sendOnOrderStatus !== false);
           setTemplateOrderStatus(cfg.templateOrderStatus || '');
           setTemplateBill(cfg.templateBill || '');
+          setTemplateCoupon(cfg.templateCoupon || '');
         }
         await fetchAvailableNumbers();
         await fetchAvailableTemplates();
@@ -157,6 +162,7 @@ export function WhatyPieSettingsCard() {
         sendOnOrderStatus,
         templateOrderStatus: templateOrderStatus.trim(),
         templateBill: templateBill.trim(),
+        templateCoupon: templateCoupon.trim(),
       });
       if (enabled) {
         usePosSettingsStore.getState().setWhatsappEnabled(true);
@@ -574,6 +580,90 @@ export function WhatyPieSettingsCard() {
                       className="text-xs font-mono"
                     />
                   )}
+                </div>
+
+                <div className="space-y-1.5 sm:col-span-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] text-muted-foreground">Lucky Draw Coupon Template</span>
+                    {templateCoupon && (
+                      <button
+                        type="button"
+                        onClick={() => setTemplateCoupon('')}
+                        className="text-[10px] text-muted-foreground hover:text-foreground underline cursor-pointer"
+                      >
+                        Clear (Use Rich Text)
+                      </button>
+                    )}
+                  </div>
+                  {availableTemplates.length > 0 ? (
+                    <select
+                      value={templateCoupon}
+                      onChange={(e) => setTemplateCoupon(e.target.value)}
+                      className="w-full text-xs font-mono h-9 px-3 rounded-md border border-input bg-background"
+                    >
+                      <option value="">None (Rich Formatted Text Message)</option>
+                      {availableTemplates.map((t) => (
+                        <option key={t.name} value={t.name}>
+                          {t.name} ({t.language}) [{t.category}]
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <Input
+                      value={templateCoupon}
+                      onChange={(e) => setTemplateCoupon(e.target.value)}
+                      placeholder="e.g. fivestar_lucky_draw_coupon"
+                      className="text-xs font-mono"
+                    />
+                  )}
+                  <div className="flex flex-wrap items-center gap-2 pt-2">
+                    <Input
+                      value={testCouponPhone}
+                      onChange={(e) => setTestCouponPhone(e.target.value)}
+                      placeholder="Test phone (e.g. 9876543210)"
+                      className="text-xs font-mono max-w-[220px]"
+                    />
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={sendingTestCoupon || !testCouponPhone.trim() || !enabled}
+                      onClick={async () => {
+                        setSendingTestCoupon(true);
+                        try {
+                          await api.post('/whatsapp/whatypie/config', {
+                            provider,
+                            enabled,
+                            apiUrl: apiUrl.trim(),
+                            apiKey: apiKey.trim(),
+                            senderPhone: senderPhone.trim(),
+                            sendOnBill,
+                            sendOnOrderStatus,
+                            templateOrderStatus: templateOrderStatus.trim(),
+                            templateBill: templateBill.trim(),
+                            templateCoupon: templateCoupon.trim(),
+                          });
+                          const { data } = await api.post('/whatsapp/whatypie/test-coupon', {
+                            phone: testCouponPhone.trim(),
+                          });
+                          if (data?.ok) {
+                            toast.success('Test coupon WhatsApp message sent!');
+                          } else {
+                            toast.error(data?.error || 'Failed to send test coupon message');
+                          }
+                        } catch (err: unknown) {
+                          const axiosErr = err as { response?: { data?: { error?: string } }; message?: string };
+                          toast.error(axiosErr.response?.data?.error || axiosErr.message || 'Test coupon failed');
+                        } finally {
+                          setSendingTestCoupon(false);
+                        }
+                      }}
+                      className="text-xs gap-1.5"
+                    >
+                      <Send className="size-3.5" />
+                      {sendingTestCoupon ? 'Sending...' : 'Send Test Coupon'}
+                    </Button>
+                  </div>
                 </div>
               </div>
             </div>

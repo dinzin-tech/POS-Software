@@ -113,6 +113,7 @@ export default function PaymentModal({ bill, initialOverridePin, onClose, onPaid
   const [justPaid, setJustPaid] = useState(false);
   const [sendingWa, setSendingWa] = useState(false);
   const [pointsEarned, setPointsEarned] = useState(0);
+  const [issuedCoupon, setIssuedCoupon] = useState<{ coupon_code: string; points: number } | null>(null);
   const [payments, setPayments] = useState<Payment[]>(
     PAYMENT_METHODS.map((method) => ({ method: method.key, amount: '' })),
   );
@@ -418,12 +419,20 @@ export default function PaymentModal({ bill, initialOverridePin, onClose, onPaid
       }
       const earned = res.data?.loyaltyPointsEarned > 0 ? res.data.loyaltyPointsEarned : 0;
       setPointsEarned(earned);
+      const couponData = res.data?.coupon as { coupon_code?: string; points?: number } | undefined;
+      if (couponData?.coupon_code) {
+        setIssuedCoupon({ coupon_code: couponData.coupon_code, points: Number(couponData.points) || 0 });
+      }
+      if (onBillUpdate) onBillUpdate(updatedBill);
       if (res.data?.kitchenDeliveryOverridden) {
         toast.success(t('kitchenDeliveryOverrideSuccess'));
       } else if (earned > 0) {
         toast.success(t('paymentRecordedWithPoints', { points: earned }));
       } else {
         toast.success(t('paymentRecorded'));
+      }
+      if (couponData?.coupon_code) {
+        toast.success(`🎟️ Lucky Draw Coupon: ${couponData.coupon_code} (${couponData.points || 0} pts)`);
       }
       setJustPaid(true);
     } catch (error: unknown) {
@@ -832,6 +841,19 @@ export default function PaymentModal({ bill, initialOverridePin, onClose, onPaid
         <div className="px-5 pb-5 border-t border-border pt-3 space-y-2">
           {justPaid ? (
             <>
+              {issuedCoupon && (
+                <div className="rounded-xl border border-amber-400/50 bg-amber-50 dark:bg-amber-950/30 px-4 py-2.5 text-center">
+                  <div className="text-[11px] font-semibold uppercase tracking-wider text-amber-700 dark:text-amber-300">
+                    🎟️ Lucky Draw Coupon Issued
+                  </div>
+                  <div className="font-mono text-lg font-extrabold tracking-widest text-foreground">
+                    {issuedCoupon.coupon_code}
+                  </div>
+                  <div className="text-xs text-muted-foreground">
+                    {issuedCoupon.points} campaign points earned
+                  </div>
+                </div>
+              )}
               {cartCustomer?.phone && (
                 isWhatsAppReady ? (
                   <Button

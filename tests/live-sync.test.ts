@@ -26,7 +26,7 @@ const {
   testLiveSyncConnection,
   stopLiveSync,
 } = require('../main/services/live-sync');
-const { pollOnlineOrders, getLastOnlineOrderPollState, resetOnlineOrdersPollingCaches } = require('../main/services/online-orders');
+const { buildMenuCatalog, pollOnlineOrders, getLastOnlineOrderPollState, resetOnlineOrdersPollingCaches } = require('../main/services/online-orders');
 const http = require('http');
 const { execFileSync, spawn } = require('child_process');
 
@@ -77,6 +77,24 @@ async function main() {
     assertEqual(payload.hourly_sales.length, 24, 'Payload hourly_sales has 24 hours');
     assertOrThrow(typeof payload.menu_hash === 'string' && payload.menu_hash.length === 64, 'Payload contains SHA-256 menu_hash');
     assertOrThrow(payload.menu_catalog && typeof payload.menu_catalog === 'object', 'Payload includes menu_catalog initially');
+
+    // 4a. Verify buildMenuCatalog strips inline Base64 data URIs while keeping normal image paths
+    db.prepare(`
+      INSERT INTO categories (id, name, slug, image_url, is_active, sort_order)
+      VALUES ('cat-test-b64', 'Test B64', 'test-b64', 'data:image/png;base64,AAAA', 1, 1)
+    `).run();
+    db.prepare(`
+      INSERT INTO products (id, category_id, name, price, image_url, is_active, sort_order)
+      VALUES ('prod-b64', 'cat-test-b64', 'Base64 Burger', 199, 'data:image/webp;base64,BBBB', 1, 1),
+             ('prod-url', 'cat-test-b64', 'Path Burger', 249, '/images/menu/path-burger.jpg', 1, 2)
+    `).run();
+    const catalog = buildMenuCatalog(db);
+    const catB64 = catalog.categories.find((c: any) => c.id === 'cat-test-b64');
+    const prodB64 = catalog.items.find((i: any) => i.id === 'prod-b64');
+    const prodUrl = catalog.items.find((i: any) => i.id === 'prod-url');
+    assertEqual(catB64?.image_url, null, 'buildMenuCatalog strips base64 data URI from category image_url');
+    assertEqual(prodB64?.image, '', 'buildMenuCatalog strips base64 data URI from product image');
+    assertEqual(prodUrl?.image, '/images/menu/path-burger.jpg', 'buildMenuCatalog preserves relative/URL product image path');
 
     // 4b. Test menu_catalog deduplication, header auth (no ?key= in URL), and 304 polling
     const capturedRequests: { method: string; url: string; headers: Record<string, unknown>; body: any }[] = [];
@@ -188,6 +206,55 @@ async function main() {
         mock508Server.close();
       }
 
+      // 4c-2. Test HTTP 413 recovery: fallback without menu_catalog + backoff when 413 persists
+      let rejectAll413 = false;
+      const push413Requests: { hasMenu: boolean }[] = [];
+      const mock413Server = http.createServer((req: any, res: any) => {
+        let rawBody = '';
+        req.on('data', (chunk: Buffer) => { rawBody += chunk.toString(); });
+        req.on('end', () => {
+          const parsed = rawBody ? JSON.parse(rawBody) : {};
+          const hasMenu = Boolean(parsed.menu_catalog);
+          push413Requests.push({ hasMenu });
+          if (rejectAll413 || hasMenu) {
+            res.writeHead(413, { 'Content-Type': 'text/plain' });
+            res.end('Payload Too Large');
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, message: 'Synced successfully' }));
+        });
+      });
+      await new Promise<void>((resolve) => mock413Server.listen(0, '127.0.0.1', () => resolve()));
+      const port413 = (mock413Server.address() as any).port;
+      const url413 = `http://127.0.0.1:${port413}/sync.php`;
+      try {
+        resetLiveSyncCaches();
+        updateLiveSyncConfig({ enabled: true, syncUrl: url413, apiKey: 'key_413' });
+
+        const recovered = await pushLiveSync();
+        assertEqual(recovered.ok, true, 'HTTP 413 with menu_catalog immediately retries without menu_catalog and succeeds');
+        assertEqual(push413Requests.length, 2, 'HTTP 413 fallback performs initial push plus one sales-only retry');
+        assertEqual(push413Requests[0].hasMenu, true, 'First attempt included menu_catalog');
+        assertEqual(push413Requests[1].hasMenu, false, 'Retry omitted menu_catalog');
+
+        const subsequent = await pushLiveSync();
+        assertEqual(subsequent.ok, true, 'Subsequent non-forced push succeeds');
+        assertEqual(push413Requests.length, 3, 'Subsequent push skips rejected menu_catalog');
+        assertEqual(push413Requests[2].hasMenu, false, 'Subsequent push does not re-trigger 413 with rejected menu_catalog');
+
+        rejectAll413 = true;
+        const hardFail413 = await pushLiveSync();
+        assertEqual(hardFail413.ok, false, 'Persistent HTTP 413 without menu_catalog returns ok=false');
+        assertOrThrow(hardFail413.message.includes('413'), 'Persistent HTTP 413 surfaces 413 error');
+        const reqsBeforeBackoff = push413Requests.length;
+        const backedOff = await pushLiveSync();
+        assertEqual(backedOff.ok, false, 'Non-forced push during 413 backoff returns ok=false');
+        assertEqual(push413Requests.length, reqsBeforeBackoff, '413 backoff prevents hammering server');
+      } finally {
+        mock413Server.close();
+      }
+
       // 4d. Real PHP bridge integration test (sync.php + api.php) when php CLI is available
       let phpAvailable = false;
       try {
@@ -250,6 +317,12 @@ async function main() {
           const postCfg = await (await fetch(`${phpApiUrl}?action=payment_config`)).json() as any;
           assertEqual(postCfg.pos_online, true, 'PHP bridge reports pos_online=true after POS sync');
           assertEqual(postCfg.store_open, true, 'PHP bridge reports store_open=true after POS sync');
+
+          const liveDataRes = await (await fetch(`${phpApiUrl}?action=data`)).json() as any;
+          assertEqual(liveDataRes.menu_catalog, undefined, 'sync.php strips menu_catalog before writing live_data.json');
+          assertEqual(liveDataRes.api_key, undefined, 'sync.php strips api_key before writing live_data.json');
+          const menuRes = await (await fetch(`${phpApiUrl}?action=menu`)).json() as any;
+          assertOrThrow(Array.isArray(menuRes.items) && menuRes.items.length >= 2, 'api.php?action=menu still serves menu_catalog.json');
 
           const submitRes = await fetch(`${phpApiUrl}?action=submit_order`, {
             method: 'POST',

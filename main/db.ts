@@ -5570,6 +5570,82 @@ export const MIGRATIONS: { version: number; name: string; up: () => void }[] = [
       `);
     },
   },
+  {
+    version: 100,
+    name: 'add_coupon_campaign_system',
+    up: () => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS coupon_campaigns (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL DEFAULT 'Lucky Draw Campaign',
+          is_active INTEGER NOT NULL DEFAULT 0,
+          min_amount REAL NOT NULL DEFAULT 699,
+          start_date TEXT NOT NULL DEFAULT '',
+          end_date TEXT NOT NULL DEFAULT '',
+          ended_at TEXT DEFAULT NULL,
+          prize_1_label TEXT NOT NULL DEFAULT '1st Prize',
+          prize_2_label TEXT NOT NULL DEFAULT '2nd Prize',
+          prize_3_label TEXT NOT NULL DEFAULT '3rd Prize',
+          default_coupon_1 TEXT NOT NULL DEFAULT '',
+          default_coupon_2 TEXT NOT NULL DEFAULT '',
+          default_coupon_3 TEXT NOT NULL DEFAULT '',
+          updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+        );
+
+        INSERT OR IGNORE INTO coupon_campaigns (
+          id, name, is_active, min_amount, start_date, end_date,
+          prize_1_label, prize_2_label, prize_3_label,
+          default_coupon_1, default_coupon_2, default_coupon_3
+        ) VALUES (
+          'default', 'Lucky Draw Campaign', 0, 699, '', '',
+          '1st Prize', '2nd Prize', '3rd Prize',
+          '', '', ''
+        );
+
+        CREATE TABLE IF NOT EXISTS campaign_coupons (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          campaign_id TEXT NOT NULL DEFAULT 'default',
+          coupon_code TEXT NOT NULL UNIQUE,
+          bill_id INTEGER REFERENCES bills(id),
+          order_id INTEGER REFERENCES orders(id),
+          bill_number TEXT,
+          order_number TEXT,
+          source TEXT NOT NULL DEFAULT 'pos',
+          customer_id TEXT,
+          customer_name TEXT NOT NULL DEFAULT '',
+          customer_phone TEXT NOT NULL,
+          customer_phone_raw TEXT NOT NULL DEFAULT '',
+          bill_total REAL NOT NULL DEFAULT 0,
+          points INTEGER NOT NULL DEFAULT 0,
+          status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'disqualified', 'won')),
+          prize_rank INTEGER DEFAULT NULL,
+          whatsapp_sent INTEGER NOT NULL DEFAULT 0,
+          whatsapp_error TEXT DEFAULT NULL,
+          issued_at TEXT NOT NULL,
+          synced_to_cloud INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_campaign_coupons_campaign ON campaign_coupons(campaign_id, issued_at);
+        CREATE INDEX IF NOT EXISTS idx_campaign_coupons_phone ON campaign_coupons(campaign_id, customer_phone);
+        CREATE INDEX IF NOT EXISTS idx_campaign_coupons_bill ON campaign_coupons(bill_id);
+        CREATE INDEX IF NOT EXISTS idx_campaign_coupons_order ON campaign_coupons(order_id);
+
+        CREATE TABLE IF NOT EXISTS campaign_draws (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          campaign_id TEXT NOT NULL DEFAULT 'default',
+          prize_1_coupon TEXT DEFAULT NULL,
+          prize_2_coupon TEXT DEFAULT NULL,
+          prize_3_coupon TEXT DEFAULT NULL,
+          excluded_coupons TEXT NOT NULL DEFAULT '[]',
+          status TEXT NOT NULL DEFAULT 'in_progress' CHECK (status IN ('in_progress', 'finalized')),
+          drawn_by_user_id TEXT DEFAULT NULL,
+          created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+          updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+        );
+      `);
+    },
+  },
 ];
 
 function syncBackupBeforeMigration(fromVersion: number, toVersion: number): void {
@@ -6309,6 +6385,7 @@ function seedWhatsAppDefaults(): void {
   insertSettingIfMissing('whatypie_send_on_order_status', 'true');
   insertSettingIfMissing('whatypie_template_order_status', '');
   insertSettingIfMissing('whatypie_template_bill', '');
+  insertSettingIfMissing('whatypie_template_coupon', '');
 }
 
 function seedInstallDefaults(): void {

@@ -1,4 +1,7 @@
 import { getDatabase, getSettingValue, now, upsertSettings } from '../db';
+import { getCouponForBill, markCouponWhatsAppSent } from './campaign';
+import * as whatsapp from './whatsapp';
+import { parsePhoneE164 } from '../lib/phone';
 
 export interface WhatyPieConfig {
   enabled: boolean;
@@ -10,6 +13,7 @@ export interface WhatyPieConfig {
   sendOnOrderStatus: boolean;
   templateOrderStatus: string;
   templateBill: string;
+  templateCoupon: string;
 }
 
 export interface TemplateVariableContext {
@@ -62,6 +66,7 @@ export function getWhatyPieConfig(): WhatyPieConfig {
   const sendOnOrderStatus = getSettingValue('whatypie_send_on_order_status') !== 'false';
   const templateOrderStatus = (getSettingValue('whatypie_template_order_status') || '').trim();
   const templateBill = (getSettingValue('whatypie_template_bill') || '').trim();
+  const templateCoupon = (getSettingValue('whatypie_template_coupon') || '').trim();
 
   return {
     enabled,
@@ -73,6 +78,7 @@ export function getWhatyPieConfig(): WhatyPieConfig {
     sendOnOrderStatus,
     templateOrderStatus,
     templateBill,
+    templateCoupon,
   };
 }
 
@@ -94,6 +100,7 @@ export function updateWhatyPieConfig(patch: Partial<WhatyPieConfig>): WhatyPieCo
   if (patch.sendOnOrderStatus !== undefined) updates['whatypie_send_on_order_status'] = patch.sendOnOrderStatus ? 'true' : 'false';
   if (patch.templateOrderStatus !== undefined) updates['whatypie_template_order_status'] = patch.templateOrderStatus.trim();
   if (patch.templateBill !== undefined) updates['whatypie_template_bill'] = patch.templateBill.trim();
+  if (patch.templateCoupon !== undefined) updates['whatypie_template_coupon'] = patch.templateCoupon.trim();
 
   upsertSettings(updates);
   return getWhatyPieConfig();
@@ -275,6 +282,16 @@ export function resolveTemplateVariables(
 ): string[] {
   const expectedCount = template.bodyVariables.length;
   if (expectedCount === 0) return [];
+
+  // Coupon templates (e.g. fivestar_lucky_draw_coupon) pass positional {{1}}..{{6}}
+  // directly from sendCampaignCouponWhatsApp; preserve exact slot order without regex guessing.
+  const lowerName = template.name.toLowerCase();
+  if ((lowerName.includes('lucky_draw') || lowerName.includes('coupon')) && providedVariables && providedVariables.length > 0) {
+    return Array.from({ length: expectedCount }, (_, idx) => {
+      const val = providedVariables[idx];
+      return val != null && String(val).trim() !== '' ? String(val).trim() : '-';
+    });
+  }
 
   const body = template.body || '';
   const parts = body.split(/\{\{(?:\d+|[a-zA-Z0-9_]+)\}\}/);
@@ -752,6 +769,7 @@ export async function sendWhatyPieBillReceipt(
   }
 
   const receiptUrl = `${baseDomain}/bill.php?id=${encodeURIComponent(bill.bill_number)}`;
+  const billCoupon = getCouponForBill(bill.id);
 
   // Asynchronously publish receipt to cloud (4-day retention)
   try {
@@ -776,6 +794,7 @@ export async function sendWhatyPieBillReceipt(
       balance: 0,
       payment_status: 'PAID',
       payment_method: 'CASH',
+      ...(billCoupon ? { coupon_code: billCoupon.coupon_code, coupon_points: billCoupon.points } : {}),
       store_name: businessName,
       store_address: getSettingValue('address') || 'BH Rd, Binnamangala, Nelmangala.',
       store_phone: getSettingValue('phone') || '+919886426278',
@@ -967,4 +986,86 @@ export async function sendWhatyPieOrderStatus(
     userId,
     kind: 'auto_followup',
   });
+}
+
+/** Sends a second separate WhatsApp message containing the Lucky Draw coupon code. */
+export async function sendCampaignCouponWhatsApp(params: {
+  phone: string;
+  couponCode: string;
+  billNumber?: string | null;
+  billTotal: number;
+  points: number;
+  customerName?: string | null;
+  billId?: number | null;
+  customerId?: string | number | null;
+  userId?: string | null;
+}): Promise<SendWhatyPieResult> {
+  const businessName = getSettingValue('restaurant_name') || getSettingValue('business_name') || 'Five Star Chicken';
+  const currencySymbol = getSettingValue('currency_symbol') || '₹';
+  const customerName = (params.customerName || '').trim() || 'Valued Customer';
+  const billRef = params.billNumber ? `Bill #${params.billNumber}` : 'your order';
+  const totalText = `${currencySymbol}${Number(params.billTotal || 0).toFixed(2)}`;
+
+  const message = [
+    `🎟️ *LUCKY DRAW COUPON - ${businessName}*`,
+    '',
+    `Hi ${customerName}, congratulations! Your ${billRef} (${totalText}) is eligible for our Lucky Draw!`,
+    '',
+    `*Your Coupon Code:* \`${params.couponCode}\``,
+    `*Points Earned:* ${params.points} pts`,
+    '',
+    'Save this coupon code for the live lucky draw. Best of luck! 🎉',
+  ].join('\n');
+
+  const config = getWhatyPieConfig();
+  const couponTemplate = config.templateCoupon;
+  let res: SendWhatyPieResult;
+
+  if (config.provider === 'whatypie' && config.enabled) {
+    res = await sendWhatyPieMessage({
+      phone: params.phone,
+      message,
+      messageType: couponTemplate ? 'template' : 'text',
+      templateName: couponTemplate || undefined,
+      templateVariables: couponTemplate
+        ? [customerName, params.couponCode, params.billNumber || '-', totalText, String(params.points), businessName]
+        : undefined,
+      templateContext: {
+        businessName,
+        billNumber: params.billNumber || '-',
+        totalAmount: totalText,
+        customerName,
+      },
+      billId: params.billId ?? null,
+      customerId: params.customerId ?? null,
+      userId: params.userId ?? null,
+      kind: 'auto_followup',
+    });
+  } else {
+    const defaultCountry = getSettingValue('country') || 'IN';
+    const parsed = parsePhoneE164(params.phone, defaultCountry);
+    if (!parsed) {
+      res = { ok: false, error: 'Invalid customer phone format' };
+    } else {
+      try {
+        const waRes = await whatsapp.sendMessage({
+          phoneE164: parsed.e164,
+          body: message,
+          billId: params.billId ?? null,
+          customerId: params.customerId != null ? Number(params.customerId) : null,
+          kind: 'auto_followup',
+          userId: params.userId || 'system',
+        });
+        res = { ok: waRes.ok, messageId: waRes.messageId, error: waRes.error };
+      } catch (err: unknown) {
+        res = { ok: false, error: (err as Error)?.message || 'WhatsApp coupon dispatch failed' };
+      }
+    }
+  }
+
+  try {
+    markCouponWhatsAppSent(params.couponCode, res.ok, res.error || null);
+  } catch { /* non-fatal */ }
+
+  return res;
 }

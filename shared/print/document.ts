@@ -163,6 +163,8 @@ export interface BillSnapshot {
   readonly pointsEarned: number;
   readonly pointsRedeemed: number;
   readonly pointsBalance: number | null;
+  readonly couponCode?: string | null;
+  readonly couponPoints?: number | null;
 }
 
 /**
@@ -409,6 +411,10 @@ export interface MessageBlock {
   readonly footerNote: DirectionalText | null;
   readonly thankYou: SemanticLabel | null;
   readonly taxIncluded: SemanticLabel;
+  readonly coupon?: {
+    readonly code: DirectionalText;
+    readonly points: number;
+  } | null;
 }
 
 /** Ordered union of every PrintDocument v1 block kind. */
@@ -767,6 +773,7 @@ export function buildBillDocument(printData: PrintData, printContext: PrintConte
       })),
   });
 
+  const couponCodeTrimmed = typeof bill.couponCode === 'string' ? bill.couponCode.trim() : '';
   const hasOnlineOrderInfo = order.onlinePlatform.length > 0 || order.externalOrderId.length > 0;
   const messages: MessageBlock = Object.freeze({
     kind: 'message',
@@ -782,6 +789,14 @@ export function buildBillDocument(printData: PrintData, printContext: PrintConte
     footerNote: business.footerNote.length > 0 ? directionalText(business.footerNote, base) : null,
     thankYou: resolveSemanticLabel(labels, 'print.thankYouShort'),
     taxIncluded: resolveSemanticLabel(labels, 'receipt.taxIncluded'),
+    ...(couponCodeTrimmed.length > 0
+      ? {
+        coupon: Object.freeze({
+          code: directionalText(couponCodeTrimmed, base),
+          points: Math.max(0, Math.floor(toFiniteNumber(bill.couponPoints))),
+        }),
+      }
+      : {}),
   });
 
   return Object.freeze({
@@ -1330,7 +1345,10 @@ function isPrintDocumentBlock(value: unknown): value is PrintDocumentBlock {
           && isDirectionalText(value.onlineOrderBanner.externalOrderId)))
         && isOptionalDirectionalText(value.footerNote)
         && (value.thankYou === null || isSemanticLabel(value.thankYou))
-        && isSemanticLabel(value.taxIncluded);
+        && isSemanticLabel(value.taxIncluded)
+        && (value.coupon === undefined || value.coupon === null || (isRecord(value.coupon)
+          && isDirectionalText(value.coupon.code)
+          && isFiniteNumber(value.coupon.points)));
     default:
       return false;
   }

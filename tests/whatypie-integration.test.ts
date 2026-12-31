@@ -228,6 +228,27 @@ async function main() {
     );
     assertEqual(padded.length, 3, 'under-specified parameters are padded to expected count to prevent #132000');
     assertOrThrow(padded.every((v: string) => Boolean(v && v.trim())), 'all resolved variables are non-empty strings');
+
+    // Test fivestar_lucky_draw_coupon preserves exact Meta {{1}}..{{6}} positional order
+    const couponResolved = resolveTemplateVariables(
+      {
+        name: 'fivestar_lucky_draw_coupon',
+        language: 'en_US',
+        category: 'MARKETING',
+        status: 'approved',
+        bodyVariables: [{ key: '1' }, { key: '2' }, { key: '3' }, { key: '4' }, { key: '5' }, { key: '6' }],
+        body: '🎟️ *LUCKY DRAW COUPON - {{6}}*\n\nHi {{1}}, thank you for your order! Your Bill #{{3}} ({{4}}) has qualified for our Lucky Draw.\n\n*Your Coupon Code:* {{2}}\n*Points Earned:* {{5}} pts',
+      },
+      { businessName: 'Five Star Chicken', customerName: 'Arjun Rao', billNumber: 'INV-0014', totalAmount: '₹750.00' },
+      ['Arjun Rao', 'FS-48291A', 'INV-0014', '₹750.00', '750', 'Five Star Chicken'],
+    );
+    assertEqual(couponResolved.length, 6, 'fivestar_lucky_draw_coupon resolves all 6 variables');
+    assertEqual(couponResolved[0], 'Arjun Rao', 'coupon {{1}} is customerName');
+    assertEqual(couponResolved[1], 'FS-48291A', 'coupon {{2}} is couponCode');
+    assertEqual(couponResolved[2], 'INV-0014', 'coupon {{3}} is billNumber');
+    assertEqual(couponResolved[3], '₹750.00', 'coupon {{4}} is totalAmount');
+    assertEqual(couponResolved[4], '750', 'coupon {{5}} is points');
+    assertEqual(couponResolved[5], 'Five Star Chicken', 'coupon {{6}} is businessName');
   } finally {
     server.close();
     closeDatabase();

@@ -638,6 +638,15 @@ export function buildClassicReceiptBytes(
     if (messages?.footerNote) {
       safePrinterText(enc, truncate(messages.footerNote.text, cols), warnings, false, arabicShaping, cols).newline();
     }
+    if (messages?.coupon?.code?.text) {
+      enc.align('center');
+      safePrinterText(enc, '-'.repeat(Math.min(cols, 32)), warnings, false, arabicShaping, cols).newline();
+      enc.bold(true);
+      safePrinterText(enc, truncate(`LUCKY DRAW: ${messages.coupon.code.text}`, cols), warnings, false, arabicShaping, cols).newline();
+      enc.bold(false);
+      safePrinterText(enc, truncate(`Campaign Points: ${messages.coupon.points} pts`, cols), warnings, false, arabicShaping, cols).newline();
+      safePrinterText(enc, '-'.repeat(Math.min(cols, 32)), warnings, false, arabicShaping, cols).newline();
+    }
   }
   printPoweredByFooter(enc, cols);
 
@@ -825,6 +834,15 @@ export function buildCompactReceiptBytes(
   safePrinterText(enc, printLabelResolver('print.thankYouShort', primaryLang), warnings, false, arabicShaping, cols).newline();
   if (messages?.footerNote) {
     safePrinterText(enc, truncate(messages.footerNote.text, cols), warnings, false, arabicShaping, cols).newline();
+  }
+  if (messages?.coupon?.code?.text) {
+    enc.align('center');
+    safePrinterText(enc, '-'.repeat(Math.min(cols, 32)), warnings, false, arabicShaping, cols).newline();
+    enc.bold(true);
+    safePrinterText(enc, truncate(`LUCKY DRAW: ${messages.coupon.code.text}`, cols), warnings, false, arabicShaping, cols).newline();
+    enc.bold(false);
+    safePrinterText(enc, truncate(`Campaign Points: ${messages.coupon.points} pts`, cols), warnings, false, arabicShaping, cols).newline();
+    safePrinterText(enc, '-'.repeat(Math.min(cols, 32)), warnings, false, arabicShaping, cols).newline();
   }
   printPoweredByFooter(enc, cols);
 

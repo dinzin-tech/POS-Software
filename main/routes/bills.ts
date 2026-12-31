@@ -28,7 +28,8 @@ import {
 import { applyPayableRounding } from '../services/tax-engine';
 import { calculateOrderTotals, recomputeOrderTotals } from '../services/orders';
 import { sendEvent } from '../services/telemetry';
-import { sendWhatyPieBillReceipt } from '../services/whatypie';
+import { sendWhatyPieBillReceipt, sendCampaignCouponWhatsApp } from '../services/whatypie';
+import { getCouponForBill, issueCouponForBill, pushCampaignCouponsToProduction, type CampaignCouponRow } from '../services/campaign';
 import {
   getCurrencyFractionDigits,
   getCurrencyMinorUnitFactor,
@@ -102,8 +103,20 @@ type BillLoyaltyRow = {
   customer_id?: number | string | null;
 };
 
-export function addBillLoyaltyFields(db: ReturnType<typeof getDatabase>, bill: BillLoyaltyRow | null | undefined) {
-  if (!bill?.customer_id) return bill;
+export function addBillLoyaltyFields<T extends BillLoyaltyRow | null | undefined>(
+  db: ReturnType<typeof getDatabase>,
+  bill: T,
+) {
+  if (!bill) return bill;
+  let couponFields: { coupon_code?: string; coupon_points?: number } = {};
+  try {
+    const coupon = getCouponForBill(bill.id);
+    if (coupon) {
+      couponFields = { coupon_code: coupon.coupon_code, coupon_points: coupon.points };
+    }
+  } catch { /* ignore when minimal test DB lacks campaign_coupons */ }
+
+  if (!bill.customer_id) return { ...bill, ...couponFields };
 
   const earned = db.prepare(
     `SELECT COALESCE(SUM(amount), 0) as total FROM loyalty_ledger WHERE bill_id = ? AND type = 'credit'`,
@@ -125,6 +138,7 @@ export function addBillLoyaltyFields(db: ReturnType<typeof getDatabase>, bill: B
 
   return {
     ...bill,
+    ...couponFields,
     points_earned: Number(earned.total) || 0,
     points_redeemed: Number(redeemed.total) || 0,
     points_balance: pointsBalance,
@@ -2015,7 +2029,7 @@ function applyPaymentBatch(
   idempotencyUserId?: string,
   overridePin?: unknown,
   clientIp = 'unknown',
-): { bill: any; walletDebited: boolean; loyaltyPointsEarned: number; kitchenDeliveryOverridden?: boolean } {
+): { bill: any; walletDebited: boolean; loyaltyPointsEarned: number; kitchenDeliveryOverridden?: boolean; coupon?: CampaignCouponRow | null } {
   if (idempotencyKey && idempotencyUserId) {
     // Look up idempotency record scoped to user or legacy fallback.
     const prior = db.prepare(`
@@ -2099,18 +2113,19 @@ function applyPaymentBatch(
   if (!bill.customer_id && effectiveCustomerId) db.prepare('UPDATE bills SET customer_id = ?, updated_at = ? WHERE id = ?').run(effectiveCustomerId, changedAt, billId);
   db.prepare(`UPDATE bills SET paid_amount = ?, balance = ?, payment_status = ?, payment_details = ?, paid_at = CASE WHEN ? = 'paid' THEN ? ELSE paid_at END, updated_at = ? WHERE id = ?`).run(newPaidCents / minorFactor, newBalanceCents / minorFactor, paymentStatus, JSON.stringify(allPayments), paymentStatus, paymentStatus === 'paid' ? changedAt : null, changedAt, billId);
   let loyaltyPointsEarned = 0;
+  let issuedCoupon: CampaignCouponRow | null = null;
   if (paymentStatus === 'paid') {
     const unpaidSibling = db.prepare(`SELECT 1 FROM bills WHERE order_id = ? AND id != ? AND payment_status NOT IN ('paid', 'refunded', 'partially_refunded') LIMIT 1`).get(bill.order_id, bill.id);
     const orderFullyPaid = !unpaidSibling;
+    const orderRow = db.prepare('SELECT status, type, table_id, customer_id, order_number, online_platform FROM orders WHERE id = ?').get(bill.order_id) as any;
     if (orderFullyPaid) {
       // Payment must not resurrect terminal orders (VALID_TRANSITIONS.cancelled = []).
-      const order = db.prepare('SELECT status, type, table_id FROM orders WHERE id = ?').get(bill.order_id) as any;
-      const canComplete = order && !['cancelled', 'completed'].includes(order.status);
+      const canComplete = orderRow && !['cancelled', 'completed'].includes(orderRow.status);
       if (canComplete) {
-        if (order.type !== 'delivery') {
+        if (orderRow.type !== 'delivery') {
           db.prepare("UPDATE orders SET status = 'completed', completed_at = ?, updated_at = ? WHERE id = ?").run(changedAt, changedAt, bill.order_id);
         }
-        if (order.table_id) db.prepare("UPDATE tables SET status = 'available', updated_at = ? WHERE id = ?").run(changedAt, order.table_id);
+        if (orderRow.table_id) db.prepare("UPDATE tables SET status = 'available', updated_at = ? WHERE id = ?").run(changedAt, orderRow.table_id);
       }
     }
     const cashback = calculateCashback(db, bill, effectiveCustomerId);
@@ -2123,6 +2138,26 @@ function applyPaymentBatch(
         loyaltyPointsEarned = finalCashback;
       }
     }
+    const resolvedCustId = effectiveCustomerId ?? bill.customer_id ?? orderRow?.customer_id;
+    const custRow = resolvedCustId
+      ? db.prepare('SELECT id, name, phone FROM customers WHERE id = ?').get(resolvedCustId) as { id: string; name?: string; phone?: string } | undefined
+      : undefined;
+    if (custRow?.phone) {
+      try {
+        issuedCoupon = issueCouponForBill({
+          billId: Number(bill.id),
+          orderId: Number(bill.order_id),
+          billNumber: bill.bill_number,
+          orderNumber: orderRow?.order_number || null,
+          source: orderRow?.online_platform ? 'website' : 'pos',
+          customerId: custRow.id,
+          customerName: custRow.name || null,
+          customerPhone: custRow.phone,
+          billTotal: Number(bill.total || 0),
+          issuedAt: changedAt,
+        });
+      } catch { /* non-fatal if campaign tables absent in minimal test db */ }
+    }
   }
   const rawBill = parseRowJson(db.prepare('SELECT * FROM bills WHERE id = ?').get(billId)) as (BillLoyaltyRow & { order_id: number; customer_id?: number | null }) | null;
   const billWithLoyalty = rawBill ? addBillLoyaltyFields(db, rawBill) : null;
@@ -2133,6 +2168,7 @@ function applyPaymentBatch(
     bill: finalBill,
     walletDebited,
     loyaltyPointsEarned,
+    ...(issuedCoupon ? { coupon: issuedCoupon } : {}),
     ...(kitchenStatus.overridden ? { kitchenDeliveryOverridden: true } : {}),
   };
   if (idempotencyKey && requestHash && idempotencyUserId) {
@@ -2160,9 +2196,32 @@ router.post('/:id/payment', requirePermission('payments.take'), (req: Request, r
     const billStatus = (result.bill as any)?.payment_status;
     if (billStatus === 'paid') {
       notifyKdsUpdate();
-      sendWhatyPieBillReceipt(Number(result.bill.id), undefined, String((req as Request & { user?: { userId?: string } }).user?.userId || '')).catch((err) => {
-        console.error('[WhatyPie] Bill receipt notification error:', err);
-      });
+      const actorUserId = String((req as Request & { user?: { userId?: string } }).user?.userId || '');
+      const issuedCoupon = (result as { coupon?: CampaignCouponRow | null }).coupon;
+      sendWhatyPieBillReceipt(Number(result.bill.id), undefined, actorUserId)
+        .catch((err) => {
+          console.error('[WhatyPie] Bill receipt notification error:', err);
+        })
+        .finally(() => {
+          if (issuedCoupon && !issuedCoupon.whatsapp_sent) {
+            sendCampaignCouponWhatsApp({
+              phone: issuedCoupon.customer_phone_raw || issuedCoupon.customer_phone,
+              couponCode: issuedCoupon.coupon_code,
+              billNumber: issuedCoupon.bill_number,
+              billTotal: issuedCoupon.bill_total,
+              points: issuedCoupon.points,
+              customerName: issuedCoupon.customer_name,
+              billId: Number(result.bill.id),
+              customerId: result.bill.customer_id ?? null,
+              userId: actorUserId || null,
+            }).catch((err) => {
+              console.error('[WhatyPie] Coupon WhatsApp notification error:', err);
+            });
+          }
+        });
+      if (issuedCoupon) {
+        void pushCampaignCouponsToProduction().catch(() => {});
+      }
     } else {
       notifyOrderUpdated();
     }
@@ -2201,9 +2260,32 @@ router.post('/:id/payments', requirePermission('payments.take'), (req: Request, 
     const billStatus = (result.bill as any)?.payment_status;
     if (billStatus === 'paid') {
       notifyKdsUpdate();
-      sendWhatyPieBillReceipt(Number(result.bill.id), undefined, String((req as Request & { user?: { userId?: string } }).user?.userId || '')).catch((err) => {
-        console.error('[WhatyPie] Bill receipt notification error:', err);
-      });
+      const actorUserId = String((req as Request & { user?: { userId?: string } }).user?.userId || '');
+      const issuedCoupon = (result as { coupon?: CampaignCouponRow | null }).coupon;
+      sendWhatyPieBillReceipt(Number(result.bill.id), undefined, actorUserId)
+        .catch((err) => {
+          console.error('[WhatyPie] Bill receipt notification error:', err);
+        })
+        .finally(() => {
+          if (issuedCoupon && !issuedCoupon.whatsapp_sent) {
+            sendCampaignCouponWhatsApp({
+              phone: issuedCoupon.customer_phone_raw || issuedCoupon.customer_phone,
+              couponCode: issuedCoupon.coupon_code,
+              billNumber: issuedCoupon.bill_number,
+              billTotal: issuedCoupon.bill_total,
+              points: issuedCoupon.points,
+              customerName: issuedCoupon.customer_name,
+              billId: Number(result.bill.id),
+              customerId: result.bill.customer_id ?? null,
+              userId: actorUserId || null,
+            }).catch((err) => {
+              console.error('[WhatyPie] Coupon WhatsApp notification error:', err);
+            });
+          }
+        });
+      if (issuedCoupon) {
+        void pushCampaignCouponsToProduction().catch(() => {});
+      }
     } else {
       notifyOrderUpdated();
     }

@@ -431,6 +431,158 @@ if ($action === 'publish_receipt') {
     ]);
     exit;
 }
+
+function loadCampaignConfigFromDirs(array $candidateDirs): array {
+    $defaults = [
+        'id' => 'default',
+        'name' => 'Five Star Lucky Draw Campaign',
+        'is_active' => false,
+        'min_amount' => 699,
+        'start_date' => '',
+        'end_date' => '',
+        'ended_at' => null,
+        'prize_1_label' => '1st Prize',
+        'prize_2_label' => '2nd Prize',
+        'prize_3_label' => '3rd Prize',
+        'default_coupon_1' => '',
+        'default_coupon_2' => '',
+        'default_coupon_3' => '',
+        'updated_at' => '',
+    ];
+    $best = null;
+    $bestTime = 0;
+    foreach ($candidateDirs as $cDir) {
+        $file = $cDir . '/campaign_config.json';
+        if (file_exists($file)) {
+            $decoded = json_decode(@file_get_contents($file) ?: '[]', true);
+            if (is_array($decoded) && !empty($decoded)) {
+                $t = !empty($decoded['updated_at']) ? (strtotime((string)$decoded['updated_at']) ?: (int)@filemtime($file)) : (int)@filemtime($file);
+                if ($best === null || $t >= $bestTime) {
+                    $bestTime = $t;
+                    $best = array_merge($defaults, $decoded);
+                }
+            }
+        }
+    }
+    return $best ?? $defaults;
+}
+
+if ($action === 'get_campaign_config') {
+    $cfg = loadCampaignConfigFromDirs($candidateDirs);
+    echo json_encode([
+        'ok' => true,
+        'campaign_config' => $cfg,
+        'server_time' => date('c'),
+    ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+function resolveCanonicalCampaignDir(array $candidateDirs, string $fallbackDir): string {
+    foreach ($candidateDirs as $cDir) {
+        if (basename(dirname($cDir)) === 'dashboard' && is_dir($cDir)) {
+            return $cDir;
+        }
+    }
+    foreach ($candidateDirs as $cDir) {
+        if (is_dir($cDir)) {
+            return $cDir;
+        }
+    }
+    return $fallbackDir;
+}
+
+if ($action === 'sync_campaign_coupons') {
+    $rawInput = $rawInputCached ?? file_get_contents('php://input');
+    $payload = json_decode($rawInput ?: '[]', true) ?: $_POST;
+    $incomingCoupons = is_array($payload['coupons'] ?? null) ? $payload['coupons'] : [];
+    $latestDraw = is_array($payload['latest_draw'] ?? null) ? $payload['latest_draw'] : null;
+
+    $storeDir = resolveCanonicalCampaignDir($candidateDirs, $dataDir);
+    $shardsDir = $storeDir . '/campaign_coupons';
+    if (!is_dir($shardsDir)) {
+        @mkdir($shardsDir, 0755, true);
+    }
+
+    // Group incoming coupons by date (YYYY-MM-DD) so we only read/write affected daily shards (~45KB max)
+    $byDate = [];
+    $newCodes = [];
+    foreach ($incomingCoupons as $row) {
+        if (!is_array($row) || empty($row['coupon_code'])) continue;
+        $code = strtoupper(trim((string)$row['coupon_code']));
+        $issuedAt = (string)($row['issued_at'] ?? date('c'));
+        $dateKey = preg_match('/^\d{4}-\d{2}-\d{2}/', $issuedAt, $m) ? $m[0] : date('Y-m-d');
+        $byDate[$dateKey][$code] = [
+            'coupon_code' => $code,
+            'bill_number' => $row['bill_number'] ?? null,
+            'order_number' => $row['order_number'] ?? null,
+            'source' => $row['source'] ?? 'pos',
+            'customer_name' => $row['customer_name'] ?? 'Valued Customer',
+            'customer_phone' => $row['customer_phone'] ?? '',
+            'bill_total' => (float)($row['bill_total'] ?? 0),
+            'points' => (int)($row['points'] ?? 0),
+            'status' => $row['status'] ?? 'active',
+            'prize_rank' => $row['prize_rank'] ?? null,
+            'issued_at' => $issuedAt,
+        ];
+        $newCodes[$code] = true;
+    }
+
+    $syncedCount = 0;
+    foreach ($byDate as $dateKey => $dayIncoming) {
+        $shardFile = $shardsDir . '/' . $dateKey . '.json';
+        $fp = @fopen($shardFile, 'c+');
+        if ($fp && @flock($fp, LOCK_EX)) {
+            $rawShard = stream_get_contents($fp);
+            $decoded = json_decode($rawShard ?: '[]', true);
+            $dayMap = [];
+            if (is_array($decoded)) {
+                foreach ($decoded as $existingRow) {
+                    if (!empty($existingRow['coupon_code'])) {
+                        $dayMap[strtoupper((string)$existingRow['coupon_code'])] = $existingRow;
+                    }
+                }
+            }
+            foreach ($dayIncoming as $code => $item) {
+                $dayMap[$code] = $item;
+                $syncedCount += 1;
+            }
+            ftruncate($fp, 0);
+            rewind($fp);
+            fwrite($fp, json_encode(array_values($dayMap), JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+            fflush($fp);
+            flock($fp, LOCK_UN);
+            fclose($fp);
+        }
+    }
+
+    if (!empty($newCodes)) {
+        $indexFile = $storeDir . '/campaign_codes.txt';
+        $existingIdx = file_exists($indexFile) ? (@file_get_contents($indexFile) ?: '') : '';
+        $toAppend = '';
+        foreach (array_keys($newCodes) as $code) {
+            if (strpos($existingIdx, $code . "\n") === false) {
+                $toAppend .= $code . "\n";
+            }
+        }
+        if ($toAppend !== '') {
+            @file_put_contents($indexFile, $toAppend, FILE_APPEND | LOCK_EX);
+        }
+    }
+
+    if ($latestDraw !== null) {
+        $encodedDraw = json_encode($latestDraw, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        @file_put_contents($storeDir . '/campaign_draw.json', $encodedDraw, LOCK_EX);
+    }
+
+    $cfg = loadCampaignConfigFromDirs($candidateDirs);
+    echo json_encode([
+        'ok' => true,
+        'synced_coupons' => $syncedCount,
+        'campaign_config' => $cfg,
+    ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
 if ($_SERVER['REQUEST_METHOD'] === 'GET') {
     echo json_encode([
         'ok' => true,
@@ -551,6 +703,8 @@ if ($posMaxSeq > 0) {
 }
 
 // 3. Atomically Write to Storage File (compact JSON, single write per unique path)
+// Strip menu_catalog (already persisted to menu_catalog.json) and api_key before writing dashboard live_data.json
+unset($data['api_key'], $data['menu_catalog']);
 $dataFile = $config['data_file'] ?? ($dataDir . '/live_data.json');
 $encoded = json_encode($data, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
 if ($encoded === false) {
@@ -584,6 +738,7 @@ echo json_encode([
     'message' => 'Synced successfully',
     'timestamp' => time(),
     'bytes_written' => $bytesWritten,
-    'store_name' => $data['store']['name'] ?? $config['store_name'] ?? 'FloCafe'
+    'store_name' => $data['store']['name'] ?? $config['store_name'] ?? 'FloCafe',
+    'campaign_config' => loadCampaignConfigFromDirs($candidateDirs),
 ]);
 

@@ -13,6 +13,7 @@ import { getTenantCurrency } from './refund';
 import { getCurrencyMinorUnitFactor, resolveRegionalSnapshot } from '../countries';
 import { paymentMethodBreakdown } from '../routes/cash-closures';
 import { buildMenuCatalog, getLastOnlineOrderPollState, getStoreStatus, pollOnlineOrders } from './online-orders';
+import { applyRemoteCampaignConfig } from './campaign';
 
 export interface LiveSyncConfig {
   enabled: boolean;
@@ -64,12 +65,16 @@ let comparisonCache: {
 } | null = null;
 let lastPushedMenuHash: string | null = null;
 let lastPushedMenuUrl: string | null = null;
+let lastRejectedMenuHash: string | null = null;
+let lastRejectedMenuUrl: string | null = null;
 
 /** Reset in-memory live sync caches (useful when settings change or in tests) */
 export function resetLiveSyncCaches(): void {
   comparisonCache = null;
   lastPushedMenuHash = null;
   lastPushedMenuUrl = null;
+  lastRejectedMenuHash = null;
+  lastRejectedMenuUrl = null;
   consecutivePushFailures = 0;
   nextPushAllowedAt = 0;
   consecutivePollFailures = 0;
@@ -637,6 +642,30 @@ export function buildLiveSyncPayload(options?: { includeMenu?: boolean }): Recor
   };
 }
 
+/** Post a snapshot payload to the shared-host sync endpoint with timeout. */
+async function postLiveSyncPayload(
+  url: string,
+  key: string,
+  payload: Record<string, unknown>,
+): Promise<globalThis.Response> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), PUSH_TIMEOUT_MS);
+  try {
+    return await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-API-Key': key,
+        'Authorization': `Bearer ${key}`,
+      },
+      body: JSON.stringify({ ...payload, api_key: key }),
+      signal: controller.signal,
+    });
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 /** Push live snapshot to shared hosting endpoint */
 export async function pushLiveSync(options?: {
   force?: boolean;
@@ -669,37 +698,41 @@ export async function pushLiveSync(options?: {
 
   isPushing = true;
   try {
-    const forceMenu = Boolean(options?.force) || lastPushedMenuUrl !== url;
-    const payload = buildLiveSyncPayload({ includeMenu: forceMenu ? true : undefined });
+    const forceMenu = Boolean(options?.force) || (lastPushedMenuUrl !== url && lastRejectedMenuUrl !== url);
+    let payload = buildLiveSyncPayload({ includeMenu: forceMenu ? true : undefined });
     const sentMenuHash = typeof payload.menu_hash === 'string' ? payload.menu_hash : null;
 
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), PUSH_TIMEOUT_MS);
+    if (!options?.force && payload.menu_catalog && lastRejectedMenuUrl === url && sentMenuHash === lastRejectedMenuHash) {
+      payload = buildLiveSyncPayload({ includeMenu: false });
+    }
 
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-API-Key': key,
-        'Authorization': `Bearer ${key}`,
-      },
-      body: JSON.stringify({ ...payload, api_key: key }),
-      signal: controller.signal,
-    });
+    let menuSkippedFor413 = false;
+    let res = await postLiveSyncPayload(url, key, payload);
 
-    clearTimeout(timeout);
+    // If menu_catalog pushed the request over the server's body limit, retry immediately without it so live sales/orders still update.
+    if (res.status === 413 && payload.menu_catalog) {
+      lastRejectedMenuHash = sentMenuHash;
+      lastRejectedMenuUrl = url;
+      payload = buildLiveSyncPayload({ includeMenu: false });
+      res = await postLiveSyncPayload(url, key, payload);
+      if (res.ok) {
+        menuSkippedFor413 = true;
+      }
+    }
 
     if (!res.ok) {
       let errMsg = res.status === 508
         ? 'Server resource limit reached (HTTP 508). Sync will retry automatically.'
-        : `Server returned HTTP ${res.status}`;
+        : res.status === 413
+          ? 'Server rejected sync payload (HTTP 413: Payload Too Large).'
+          : `Server returned HTTP ${res.status}`;
       try {
         const errJson = (await res.json()) as { error?: string };
         if (errJson?.error) errMsg = String(errJson.error);
       } catch {
         // ignore
       }
-      if (res.status === 508 || res.status === 429 || res.status >= 500) {
+      if (res.status === 413 || res.status === 508 || res.status === 429 || res.status >= 500) {
         consecutivePushFailures += 1;
         const delay = Math.min(PUSH_BACKOFF_MAX_MS, PUSH_BACKOFF_BASE_MS * (2 ** Math.min(consecutivePushFailures - 1, 3)));
         nextPushAllowedAt = Date.now() + delay;
@@ -711,9 +744,9 @@ export async function pushLiveSync(options?: {
       return { ok: false, message: errMsg };
     }
 
-    let data: { ok?: boolean; message?: string; error?: string } | null = null;
+    let data: { ok?: boolean; message?: string; error?: string; campaign_config?: Record<string, unknown> } | null = null;
     try {
-      data = (await res.json()) as { ok?: boolean; message?: string; error?: string };
+      data = (await res.json()) as { ok?: boolean; message?: string; error?: string; campaign_config?: Record<string, unknown> };
     } catch {
       const errMsg = 'Sync failed: Endpoint returned an HTML page instead of sync.php JSON response. Ensure URL ends with /sync.php';
       upsertSettings({
@@ -732,13 +765,21 @@ export async function pushLiveSync(options?: {
       return { ok: false, message: errMsg };
     }
 
+    if (data.campaign_config) {
+      try {
+        applyRemoteCampaignConfig(data.campaign_config);
+      } catch { /* non-fatal */ }
+    }
+
     consecutivePushFailures = 0;
     nextPushAllowedAt = 0;
     nextPollAllowedAt = 0;
 
-    if (sentMenuHash) {
+    if (payload.menu_catalog && sentMenuHash) {
       lastPushedMenuHash = sentMenuHash;
       lastPushedMenuUrl = url;
+      lastRejectedMenuHash = null;
+      lastRejectedMenuUrl = null;
     }
 
     const nowIso = new Date().toISOString();
@@ -748,7 +789,12 @@ export async function pushLiveSync(options?: {
       live_sync_last_error: '',
     });
 
-    return { ok: true, message: 'Sync completed successfully' };
+    return {
+      ok: true,
+      message: menuSkippedFor413
+        ? 'Live data synced (menu catalog skipped due to server 413 size limit)'
+        : 'Sync completed successfully',
+    };
   } catch (error: unknown) {
     const err = error as { name?: string; message?: string };
     const msg = err.name === 'AbortError'

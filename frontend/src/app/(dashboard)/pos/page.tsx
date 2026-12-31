@@ -921,6 +921,10 @@ export default function POSPage() {
         ? t('orderPaidWithPoints', { number: orderData.order.order_number, points: pointsEarned })
         : t('orderPaid', { number: orderData.order.order_number });
       toast.success(successMsg);
+      const issuedCoupon = paymentResponse.data?.coupon as { coupon_code?: string; points?: number } | undefined;
+      if (issuedCoupon?.coupon_code) {
+        toast.success(`🎟️ Lucky Draw Coupon: ${issuedCoupon.coupon_code} (${issuedCoupon.points || 0} pts)`);
+      }
       if (cart.tableId) {
         try {
           const deleted = await heldOrders.removeHeldOrder(cart.tableId, cart.heldOrderId || undefined);

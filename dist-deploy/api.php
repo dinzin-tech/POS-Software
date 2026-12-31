@@ -805,11 +805,105 @@ if ($action === 'submit_order' || $action === 'order') {
         'razorpay_signature' => $razorpaySignature,
     ];
 
+    // Check active Lucky Draw Campaign for paid website orders
+    $candidateDirs = getCandidateDataDirs($dataDir);
+    $issuedCouponCode = '';
+    $issuedCouponPoints = 0;
+    if ($isPaid) {
+        $campaignCfg = null;
+        $bestTime = 0;
+        foreach ($candidateDirs as $cDir) {
+            $cfgFile = $cDir . '/campaign_config.json';
+            if (file_exists($cfgFile)) {
+                $decoded = json_decode(@file_get_contents($cfgFile) ?: '[]', true);
+                if (is_array($decoded) && !empty($decoded)) {
+                    $t = !empty($decoded['updated_at']) ? (strtotime((string)$decoded['updated_at']) ?: (int)@filemtime($cfgFile)) : (int)@filemtime($cfgFile);
+                    if ($campaignCfg === null || $t >= $bestTime) {
+                        $bestTime = $t;
+                        $campaignCfg = $decoded;
+                    }
+                }
+            }
+        }
+        if (is_array($campaignCfg) && !empty($campaignCfg['is_active']) && empty($campaignCfg['ended_at'])) {
+            $istNow = new DateTimeImmutable('now', new DateTimeZone('Asia/Kolkata'));
+            $todayIst = $istNow->format('Y-m-d');
+            $startDate = trim((string)($campaignCfg['start_date'] ?? ''));
+            $endDate = trim((string)($campaignCfg['end_date'] ?? ''));
+            $withinDates = ($startDate === '' || $todayIst >= $startDate) && ($endDate === '' || $todayIst <= $endDate);
+            $minAmount = isset($campaignCfg['min_amount']) ? (float)$campaignCfg['min_amount'] : 699.0;
+            $phoneDigits = preg_replace('/\D/', '', $customerPhone);
+            if ($withinDates && $grandTotal >= $minAmount && strlen($phoneDigits) >= 10) {
+                $canonPhone = (strlen($phoneDigits) === 12 && strpos($phoneDigits, '91') === 0)
+                    ? substr($phoneDigits, 2)
+                    : ((strlen($phoneDigits) === 11 && strpos($phoneDigits, '0') === 0) ? substr($phoneDigits, 1) : $phoneDigits);
+                $storeDir = $dataDir;
+                foreach ($candidateDirs as $cDir) {
+                    if (basename(dirname($cDir)) === 'dashboard' && is_dir($cDir)) {
+                        $storeDir = $cDir;
+                        break;
+                    }
+                }
+                $shardsDir = $storeDir . '/campaign_coupons';
+                if (!is_dir($shardsDir)) {
+                    @mkdir($shardsDir, 0755, true);
+                }
+                $indexFile = $storeDir . '/campaign_codes.txt';
+                $codeIndexStr = file_exists($indexFile) ? (@file_get_contents($indexFile) ?: '') : '';
+
+                $alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+                $maxIdx = strlen($alphabet) - 1;
+                for ($attempt = 0; $attempt < 30; $attempt++) {
+                    $suffix = '';
+                    for ($i = 0; $i < 6; $i++) {
+                        $suffix .= $alphabet[random_int(0, $maxIdx)];
+                    }
+                    $candidate = 'FS-' . $suffix;
+                    if (strpos($codeIndexStr, $candidate . "\n") === false) {
+                        $issuedCouponCode = $candidate;
+                        break;
+                    }
+                }
+                if ($issuedCouponCode !== '') {
+                    $issuedCouponPoints = max(1, (int)floor($grandTotal));
+                    $newOrder['coupon_code'] = $issuedCouponCode;
+                    $newOrder['coupon_points'] = $issuedCouponPoints;
+                    $shardFile = $shardsDir . '/' . $todayIst . '.json';
+                    $fp = @fopen($shardFile, 'c+');
+                    if ($fp && @flock($fp, LOCK_EX)) {
+                        $rawShard = stream_get_contents($fp);
+                        $dayList = json_decode($rawShard ?: '[]', true);
+                        if (!is_array($dayList)) $dayList = [];
+                        $dayList[] = [
+                            'coupon_code' => $issuedCouponCode,
+                            'bill_number' => null,
+                            'order_number' => $orderNumber,
+                            'source' => 'website',
+                            'customer_name' => $customerName,
+                            'customer_phone' => $canonPhone,
+                            'bill_total' => $grandTotal,
+                            'points' => $issuedCouponPoints,
+                            'status' => 'active',
+                            'prize_rank' => null,
+                            'issued_at' => date('c'),
+                        ];
+                        ftruncate($fp, 0);
+                        rewind($fp);
+                        fwrite($fp, json_encode($dayList, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+                        fflush($fp);
+                        flock($fp, LOCK_UN);
+                        fclose($fp);
+                    }
+                    @file_put_contents($indexFile, $issuedCouponCode . "\n", FILE_APPEND | LOCK_EX);
+                }
+            }
+        }
+    }
+
     // Atomically append into data/pending_orders.json across existing valid data directories
     if (!is_dir($dataDir)) {
         @mkdir($dataDir, 0755, true);
     }
-    $candidateDirs = getCandidateDataDirs($dataDir);
     foreach ($candidateDirs as $cDir) {
         if (!is_dir($cDir)) continue;
         $pendingOrdersFile = $cDir . '/pending_orders.json';
@@ -861,6 +955,8 @@ if ($action === 'submit_order' || $action === 'order') {
         'payment_status' => strtoupper($paymentStatus),
         'payment_method' => strtoupper($paymentMethod),
         'payment_id' => $paymentId,
+        'coupon_code' => $issuedCouponCode,
+        'coupon_points' => $issuedCouponPoints,
         'store_name' => 'Five Star',
         'store_address' => 'BH Rd, Binnamangala, Nelmangala.',
         'store_phone' => '+919886426278',
@@ -889,6 +985,8 @@ if ($action === 'submit_order' || $action === 'order') {
         'order_id' => $orderId,
         'order_number' => $orderNumber,
         'bill_url' => $billUrl,
+        'coupon_code' => $issuedCouponCode ?: null,
+        'coupon_points' => $issuedCouponPoints ?: null,
         'message' => 'Order submitted successfully! Sent to kitchen for KOT generation and bill dispatch.',
         'order' => $newOrder,
     ]);

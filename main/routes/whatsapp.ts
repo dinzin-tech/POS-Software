@@ -77,6 +77,27 @@ router.get('/whatypie/templates', requirePermission('whatsapp.manage'), asyncHan
   res.json({ success: true, templates });
 }));
 
+router.post('/whatypie/test-coupon', requirePermission('whatsapp.manage'), asyncHandler(async (req: Request, res: Response) => {
+  const phone = typeof req.body?.phone === 'string' ? req.body.phone.trim() : '';
+  const customerName = typeof req.body?.customerName === 'string' ? req.body.customerName.trim() : 'Test Customer';
+  if (!phone) {
+    return res.status(400).json({ ok: false, error: 'Phone number is required' });
+  }
+  const userId = (req as Request & { user?: { userId?: string } }).user?.userId || null;
+  const result = await whatypie.sendCampaignCouponWhatsApp({
+    phone,
+    couponCode: 'FS-TEST99',
+    billNumber: 'INV-TEST-001',
+    billTotal: 750,
+    points: 750,
+    customerName,
+    billId: null,
+    customerId: null,
+    userId,
+  });
+  return res.status(result.ok ? 200 : 502).json(result);
+}));
+
 router.post('/settings', requirePermission('whatsapp.manage'), (req: Request, res: Response) => {
   const next = (req.body as { filterGroups?: boolean } | undefined)?.filterGroups;
   if (typeof next !== 'boolean') {

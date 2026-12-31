@@ -1,6 +1,7 @@
 import { Router, Request, Response } from 'express';
 import { getDatabase, now, attachEffectiveAddons, isKotPrintingEnabled, isServerBillPrintingEnabled, parseItemJson } from '../db';
 import { getOrderWithItems } from './bills';
+import { getCouponForBill } from '../services/campaign';
 import { randomUUID } from 'node:crypto';
 import { printViaNetwork, printViaUSB, buildTestPage, printReceiptDetailed, printKOTDetailed, printDeliverySlipDetailed, detectConnectedPrinters, prepareReceipt, escPosToText } from '../printers/thermal';
 import { buildDeliverySlipPrintData, type DeliverySlipOrderRow } from '../printers/document-delivery-slip';
@@ -402,6 +403,13 @@ router.post('/print-bill', requirePermission('printing.execute'), asyncHandler(a
 
     let order: any;
     if (bill) {
+      if (bill.id) {
+        const coupon = getCouponForBill(bill.id);
+        if (coupon) {
+          bill.coupon_code = coupon.coupon_code;
+          bill.coupon_points = coupon.points;
+        }
+      }
       order = db.prepare('SELECT * FROM orders WHERE id = ?').get(bill.order_id);
       if (!order) {
         console.log('[Print Bill] Rejected: order not found');

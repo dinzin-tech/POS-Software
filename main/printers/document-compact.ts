@@ -455,6 +455,22 @@ export function renderBillDocumentToCompactLines(
     messageFooterSourceLines.push(labelOf(messages.thankYou));
     messageFooterSourceControlLines.push(lines.at(-1) ?? '');
   }
+  if (messages?.coupon?.code?.text) {
+    const couponLine = `LUCKY DRAW COUPON: ${messages.coupon.code.text}`;
+    const ptsLine = `Campaign Points: ${messages.coupon.points} pts`;
+    lines.push(dash);
+    messageFooterSourceLines.push(dash);
+    messageFooterSourceControlLines.push(dash);
+    lines.push('{CENTER}{BOLD}' + normalize(couponLine) + '{/BOLD}{/CENTER}');
+    messageFooterSourceLines.push(couponLine);
+    messageFooterSourceControlLines.push(lines.at(-1) ?? '');
+    lines.push('{CENTER}' + normalize(ptsLine) + '{/CENTER}');
+    messageFooterSourceLines.push(ptsLine);
+    messageFooterSourceControlLines.push(lines.at(-1) ?? '');
+    lines.push(dash);
+    messageFooterSourceLines.push(dash);
+    messageFooterSourceControlLines.push(dash);
+  }
   markGroup('message', messageFooterStart, messageFooterSourceLines, messageFooterSourceControlLines);
   appendPoweredByFooter(lines, cols);
   lines.push('{CUT}');

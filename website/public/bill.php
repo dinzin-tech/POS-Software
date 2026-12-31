@@ -42,11 +42,11 @@ if (!file_exists($htaccessFile)) {
     @file_put_contents($htaccessFile, "Order Allow,Deny\nDeny from all\n<FilesMatch \"\.(php)$\">\nAllow from all\n</FilesMatch>\n");
 }
 
-// 2. Auto-Clean Expired Receipts (Retention: 4 Days = 345,600 Seconds)
+// 2. Auto-Clean Expired Receipts probabilistically (~2% of requests) to avoid glob() on every customer view
 $retentionSeconds = 4 * 86400;
 $cutoffTime = time() - $retentionSeconds;
 
-if (is_dir($receiptsDir)) {
+if (is_dir($receiptsDir) && mt_rand(1, 50) === 1) {
     $allReceiptFiles = glob($receiptsDir . '/*.json');
     if ($allReceiptFiles) {
         foreach ($allReceiptFiles as $file) {
@@ -219,6 +219,8 @@ $balance = (float)($receiptData['balance'] ?? max(0, $total - $paidAmount));
 $paymentStatus = strtoupper((string)($receiptData['payment_status'] ?? ($paidAmount >= $total ? 'PAID' : 'UNPAID')));
 $paymentMethod = strtoupper((string)($receiptData['payment_method'] ?? 'CASH'));
 $paymentId = (string)($receiptData['payment_id'] ?? '');
+$couponCode = trim((string)($receiptData['coupon_code'] ?? ''));
+$couponPoints = (int)($receiptData['coupon_points'] ?? 0);
 
 $isPaidInFull = ($paymentStatus === 'PAID') || ($paidAmount >= $total && $total > 0);
 
@@ -446,6 +448,34 @@ $isPaidInFull = ($paymentStatus === 'PAID') || ($paidAmount >= $total && $total 
       font-size: 12px;
       font-weight: 700;
       letter-spacing: 0.05em;
+    }
+
+    .coupon-box {
+      margin: 12px 0;
+      padding: 12px 10px;
+      border: 2px dashed #d97706;
+      background: #fffbeb;
+      border-radius: 8px;
+      text-align: center;
+    }
+    .coupon-box-title {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      color: #b45309;
+      text-transform: uppercase;
+    }
+    .coupon-box-code {
+      font-size: 20px;
+      font-weight: 800;
+      letter-spacing: 0.12em;
+      color: #111827;
+      margin: 4px 0;
+    }
+    .coupon-box-pts {
+      font-size: 11px;
+      color: #78350f;
+      font-weight: 600;
     }
 
     /* Store Footer */
@@ -735,6 +765,16 @@ $isPaidInFull = ($paymentStatus === 'PAID') || ($paidAmount >= $total && $total 
           </div>
           <div class="status-badge-container">
             <span class="badge-unpaid">⏳ PAYMENT DUE AT COUNTER</span>
+          </div>
+        <?php endif; ?>
+
+        <?php if ($couponCode !== ''): ?>
+          <div class="coupon-box">
+            <div class="coupon-box-title">🎟️ Lucky Draw Coupon</div>
+            <div class="coupon-box-code"><?php echo htmlspecialchars($couponCode); ?></div>
+            <?php if ($couponPoints > 0): ?>
+              <div class="coupon-box-pts">Campaign Points Earned: <?php echo number_format($couponPoints); ?> pts</div>
+            <?php endif; ?>
           </div>
         <?php endif; ?>
 

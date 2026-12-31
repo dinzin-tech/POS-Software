@@ -141,6 +141,7 @@ export function buildBillPrintData(order: any, bill: any, business: any, isRepri
       pointsBalance: business?.points_balance === null || business?.points_balance === undefined
         ? null
         : Number(business.points_balance) || 0,
+      ...(bill?.coupon_code ? { couponCode: String(bill.coupon_code), couponPoints: Number(bill?.coupon_points) || 0 } : {}),
     },
     business: {
       name: String(business?.name ?? ''),
@@ -708,6 +709,22 @@ export function renderBillDocumentToClassicLines(
           pushCenteredWrapped(segment.post, block.footerNote.text, cols, options.language, options.capabilities);
           segment.sourceLines.post.push(block.footerNote.text);
           segment.sourceControlLines.post.push(segment.post[start] ?? '');
+        }
+        if (block.coupon?.code?.text) {
+          const couponLine = `LUCKY DRAW COUPON: ${block.coupon.code.text}`;
+          const ptsLine = `Campaign Points: ${block.coupon.points} pts`;
+          segment.post.push(dash);
+          segment.sourceLines.post.push(dash);
+          segment.sourceControlLines.post.push(dash);
+          segment.post.push('{CENTER}{BOLD}' + normalize(couponLine) + '{/BOLD}{/CENTER}');
+          segment.sourceLines.post.push(couponLine);
+          segment.sourceControlLines.post.push(segment.post.at(-1) ?? '');
+          segment.post.push('{CENTER}' + normalize(ptsLine) + '{/CENTER}');
+          segment.sourceLines.post.push(ptsLine);
+          segment.sourceControlLines.post.push(segment.post.at(-1) ?? '');
+          segment.post.push(dash);
+          segment.sourceLines.post.push(dash);
+          segment.sourceControlLines.post.push(dash);
         }
         break;
       }
